@@ -1,0 +1,214 @@
+//! The Operative: No One Lives Forever recompiled to native code with recomp_kit: who the game is and where it goes beyond
+//! plain Windows. The program (main.rs) runs it; the launcher (launcher/) shows its settings.
+
+pub mod hooks;
+
+use recomp::smc::SmcSpec;
+use recomp::ver::Version;
+use std::path::Path;
+use win32::{Game, Identity};
+
+/// The versions of the game's EXE this port knows; the first is the reference version: every
+/// address in this crate (hooks, symbols.txt) is one of its addresses (`Us(0x...)`).
+static VERSIONS: [Version; 1] = [Version {
+    // lithtech.exe of the US release (2000-10-08), the engine. NOLF.exe next to it is only the
+    // launcher (and carries the CD's copy protection); the port starts the engine itself
+    sha256: "60af3a80d91c45300ad977b788919b5cf8ba347bc5e45537f89423f34b319300",
+    name: "US",
+    map: None,
+}];
+
+static ID: Identity = Identity {
+    title: "The Operative: No One Lives Forever",
+    version: env!("CARGO_PKG_VERSION"),
+    exe: "lithtech.exe",
+    versions: &VERSIONS,
+    // where the original installer put the game (GetModuleFileName answers with it)
+    install_dir: r"C:\Program Files\Fox\No One Lives Forever",
+    // the game folder's name in game_files (and on the CD, if the CD has one)
+    folder: "Game",
+    cd_folder: Some("Game"),
+    // the CD's volume label and serial, if the game checks for its CD (GetVolumeInformationA)
+    cd: None,
+    // a game on several CDs, or with editions (languages) whose CDs differ: one
+    // `win32::game::Edition` each, with its name, title, the names of its EXE's versions, its
+    // CDs' volume labels in order (&["GAME1", "GAME2"]: the launcher then keeps an image of
+    // each, and `mounts` can show the game their files) and the folder on its CDs ("": the
+    // top). One edition is installed at a time (`setup::change_edition`). Empty: one CD
+    editions: &[win32::game::Edition {
+        name: "US",
+        title: "The Operative: No One Lives Forever",
+        versions: &["US"],
+        // CD 1 has the engine (Game) and Data\NOLF.REZ, CD 2 Data\NOLF2.REZ
+        discs: &["Nolf Disc 1", "NOLFDISC2"],
+        cd_dir: "",
+    }],
+    computer_name: "PC",
+    // the engine reads no registry (no advapi32 import); the installer's key, for the port's
+    // own settings
+    registry_key: r"HKEY_LOCAL_MACHINE\Software\Monolith Productions\No One Lives Forever\1.0",
+    registry_seed: &[],
+    // files and folders next to the EXE without which the game cannot start
+    required: &[
+        "d3d.ren",
+        "server.dll",
+        "ltmsg.dll",
+        "autoexec.cfg",
+        "defaults.cfg",
+        "defctrls.cfg",
+    ],
+    // other files kept in the game folder: the game's DLLs taken out of NOLF2.REZ (`rez_dlls`)
+    game_files: &["cshell.dll", "cres.dll", "object.lto", "sres.dll"],
+    // a file in the CD's video folder, if the game has videos there
+    video_marker: None,
+    // the game is on its CD only inside InstallShield cabinets (data1.cab): the file groups
+    // not installed from them, e.g. Some(&["Uninstal Files", "AVI Files"]); None: the files
+    // lie on the CD as they are
+    cab_left_out: None,
+    // the game is on its CD only inside an InstallShield 3 archive (`rtools isz` lists it):
+    // its path on the CD, e.g. Some("SETUP/DATA.Z")
+    z_archive: None,
+    // network discovery (DirectPlay over UDP): 8 bytes of the game's own, question and answer
+    net_magic: (b"GAMENET?", b"GAMENET!"),
+    log_file: "no_one_rusts_forever.log",
+};
+
+/// The game's own code, which CD 2 has only inside Data\NOLF2.REZ, at its top: the client
+/// (cshell.dll) and its texts and pictures (cres.dll), the server's objects (object.lto) and
+/// texts (sres.dll). The engine copies each out of the .REZ and loads the copy; here they are
+/// taken out once and compiled with the engine.
+const REZ_DLLS: [&str; 4] = ["cshell.dll", "cres.dll", "object.lto", "sres.dll"];
+/// the .REZ files on the CDs (CD, path), in the order the launcher names them
+const REZ: [(usize, &str); 2] = [(0, "Data/NOLF.REZ"), (1, "Data/NOLF2.REZ")];
+
+/// Take `REZ_DLLS` out of CD 2's NOLF2.REZ into the game folder (each under another name
+/// until it is whole).
+fn rez_dlls(game_dir: &Path) -> Result<(), String> {
+    if REZ_DLLS.iter().all(|n| game_dir.join(n).is_file()) {
+        return Ok(());
+    }
+    let (disc, path) = REZ[1];
+    let label = ID.editions[0].discs[disc];
+    let image = win32::setup::disc_images()
+        .get(disc)
+        .cloned()
+        .flatten()
+        .ok_or_else(|| {
+            format!(
+                "The image of CD 2 ({label}) was not found. It holds the game's own \
+                 program files. Put it next to the image of CD 1 and start again."
+            )
+        })?;
+    let fail = |e: std::io::Error| format!("Cannot read {path} on {}: {e}", image.display());
+    let track = win32::setup::data_track(&image);
+    let mut iso = win32::iso::Iso::open(&track)
+        .ok_or_else(|| format!("{} is not a CD image", image.display()))?;
+    let mut at = iso.root();
+    for part in path.split('/') {
+        at = iso
+            .get(&at, part)
+            .ok_or_else(|| format!("{} holds no {path}: is it CD 2?", image.display()))?;
+    }
+    let mut rez = win32::rez::Rez::open(iso.open_file(&at).map_err(fail)?).map_err(fail)?;
+    eprintln!("setup: taking the game's DLLs from {path} on {}", image.display());
+    for name in REZ_DLLS {
+        let f = rez
+            .find(name)
+            .cloned()
+            .ok_or_else(|| format!("{path} on {} holds no {name}", image.display()))?;
+        let bytes = rez.read(&f).map_err(fail)?;
+        let part = game_dir.join(format!("{name}.part"));
+        std::fs::write(&part, bytes)
+            .and_then(|()| std::fs::rename(&part, game_dir.join(name)))
+            .map_err(|e| format!("{}: {e}", game_dir.join(name).display()))?;
+    }
+    Ok(())
+}
+
+pub struct MyGame;
+
+impl Game for MyGame {
+    fn identity(&self) -> &'static Identity {
+        &ID
+    }
+
+    fn functions(&self, img: &recomp::image::Image) -> Vec<(u32, u32, String)> {
+        // a Ghidra export, when there is one (only function boundaries: fine to commit):
+        // recomp::image::load_functions(include_str!("../data/functions.json"))
+        // or read at run time from a command-line option (`config::env("FUNCTIONS")` is
+        // `--functions=<file>`):
+        // let path = recomp::config::env("FUNCTIONS").unwrap_or_else(|| "data/functions.json".into());
+        // recomp::image::load_functions(&std::fs::read_to_string(&path).unwrap())
+        let mut code = recomp::discover::Code::new(img);
+        let mut seeds = vec![(img.entry, "entry".into())];
+        // the DllMain and exports of the game's DLLs (`dlls`), else they are never compiled
+        seeds.extend(win32::platform::module::seeds());
+        // every hooked function (some are called only through a pointer)
+        seeds.extend(hooks::all().into_iter().map(|(a, _)| (a, format!("hook_{a:x}"))));
+        recomp::discover::find_functions(&mut code, &seeds)
+    }
+
+    fn smc(&self) -> SmcSpec {
+        // self-modifying code beyond `mov [code], x` (see `rtools smc`). A game that copies
+        // code variants from a table over its own code (a software renderer for the 555 and
+        // 565 pixel formats) names the table, an address of the reference version:
+        // SmcSpec {
+        //     patch_tables: vec![recomp::smc::PatchTable { at: recomp::ver::Us(0x48ea20).at(), variants: 2 }],
+        //     imm_fields: Vec::new(),
+        // }
+        SmcSpec::default()
+    }
+
+    fn prepare(&self, game_dir: &Path) -> Result<(), String> {
+        rez_dlls(game_dir)
+    }
+
+    fn dlls(&self) -> &'static [(&'static str, u32)] {
+        // the engine's parts and the game's own code (`REZ_DLLS`). Each wants 0x10000000,
+        // inside our heap: they go above it, by their relocations
+        &[
+            ("ltmsg.dll", 0x5000_0000),
+            ("d3d.ren", 0x5010_0000),
+            ("server.dll", 0x5020_0000),
+            ("cres.dll", 0x5030_0000),
+            ("sres.dll", 0x5040_0000),
+            ("cshell.dll", 0x5100_0000),
+            ("object.lto", 0x5200_0000),
+        ]
+    }
+
+    fn d3d_pixel_shift(&self) -> f32 {
+        // the renderer draws a rectangle over pixels 0...n-1 from -0.01 to n-0.01
+        0.49
+    }
+
+    fn command_line(&self) -> String {
+        // as the launcher (NOLF.exe) starts the engine: the game's name and its .REZ files
+        let rez: String = REZ
+            .iter()
+            .map(|(_, p)| format!(" -rez {}", p.rsplit('/').next().unwrap()))
+            .collect();
+        format!("{} -windowtitle \"{}\"{rez}", ID.exe, ID.title)
+    }
+
+    fn mounts(&self) -> Vec<win32::platform::vfs::Mount> {
+        // the .REZ files stay in the CD images; the installer put them next to the engine
+        REZ.iter()
+            .map(|&(disc, path)| win32::platform::vfs::Mount {
+                guest: format!("{}\\{}", ID.install_dir, path.rsplit('/').next().unwrap()),
+                to: win32::platform::vfs::Target::Disc(disc, path),
+            })
+            .collect()
+    }
+
+    fn hooks(&self) -> Vec<(u32, recomp::rt::Hook)> {
+        hooks::all()
+    }
+
+    fn on_start(&self) {
+        recomp::image::set_symbols(include_str!("../data/symbols.txt"));
+    }
+}
+
+/// The game, for the program (main.rs) and the launcher (launcher/).
+pub static GAME: MyGame = MyGame;
