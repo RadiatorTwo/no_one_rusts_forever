@@ -2289,6 +2289,15 @@ fn channel(v: u32, mask: u32) -> u32 {
 /// inside the colour key range `key` transparent.
 fn rgba(info: &ddraw::Info, bottom_first: bool, key: Option<(u32, u32)>) -> Vec<u32> {
     let m = mem();
+    if let Some(code) = ddraw::fourcc(&info.fmt) {
+        let bytes = super::dxt::size(info.w, info.h, code) as usize;
+        let px = super::dxt::decode(m.slice(info.pixels, bytes), info.w, info.h, code);
+        return if bottom_first {
+            px.chunks(info.w as usize).rev().flatten().copied().collect()
+        } else {
+            px
+        };
+    }
     let [flags, r, g, b, a] = info.fmt;
     let a = if flags & 1 != 0 { a } else { 0 };
     let mut out = Vec::with_capacity((info.w * info.h) as usize);
@@ -2892,7 +2901,7 @@ impl Render {
             unsafe { gl.generate_mipmap(glow::TEXTURE_2D) };
             t.stamp = info.stamp;
             t.keyed = info.ckey.is_some();
-            t.alpha = info.fmt[0] & 1 != 0;
+            t.alpha = info.fmt[0] & 1 != 0 || ddraw::fourcc(&info.fmt).is_some();
             // its parameters as GL has them now (`super::gl::texture`)
             self.params.remove(&t.tex);
             self.applied = None;

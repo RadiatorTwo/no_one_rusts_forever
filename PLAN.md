@@ -18,8 +18,9 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
 
 ## 3. Playing
 
-- [ ] the first level starts and plays
-- [ ] sound, music, videos
+- [ ] the first level starts and plays: it starts (cutscenes, then the first person view in
+  UNITY's hall, 2026-12-26); walking does not work yet, see "Go on here"
+- [ ] sound, music, videos: speech and effects play (2026-12-26); DirectMusic and Bink missing
 - [ ] saving and loading
 - [ ] the whole game played through
 
@@ -106,9 +107,7 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
   bright edge while the start picture fades). `Game::d3d_pixel_shift` (0.49 here) moves every
   pre-transformed vertex to the pixel's edge.
 - The start picture is dark at first and at its end: that is its fade, not a fault. The
-  woman in the main menu is a white figure with only the glasses and the pistol textured:
-  the game draws her body without a texture (texture 0, white). Taken as the menu's look;
-  to be compared with the original once.
+  white woman in the main menu was a fault of ours (DXT textures, below).
 - The mouse: the menus take WM_MOUSEMOVE and the button messages through a window procedure
   cshell.dll puts in with SetWindowLongA (0x1007cd00 in the file; mouse move 0x10033f90,
   left button 0x10033cc0). The engine also reads DirectInput every frame and sets the
@@ -127,10 +126,47 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
   name (all of them slowed the game too much to reach the menu).
 - Open: DirectMusic (CoCreateInstance of CLSID_DirectMusicPerformance fails, the game goes
   on without music), Binkw32.dll (LoadLibraryA fails, no logo videos), winsock #4 #6 #18
-  #21 #151, sounds not listened to yet (`--audio-out`), MPEG audio in sounds
-  (AIL_decompress_ASI).
+  #21 #151.
+
+### The first mission (2026-12-26)
+
+- The way there by script: `--input="30000:click@87,162 34000:click@87,162 38000:click@75,162
+  42000:click@90,157 46000:click@588,445 51000:click@510,437 64000:Space"` (after a new build;
+  16 s earlier when the code is compiled already). Space skips a cutscene, Escape opens the
+  game's menu.
+- White figures, wrong textures on the walls, 50 fps: most textures are DXT1/3/5. d3d.ren makes
+  a system memory surface with the FourCC (DDPF_RGB left set beside it), compares dwLinearSize
+  with the size it expects (0x1003a7e7) and blits it onto a 565/1555/4444 texture. CreateSurface
+  gave a 555 surface, so it gave up and tried again at every draw (150000 surfaces a minute).
+  Now `dxt.rs` and FourCC surfaces in `ddraw.rs`; 105 to 190 fps in the mission. DXT is not in
+  EnumTextureFormats yet: with it the renderer would take the textures as they are, without
+  the way over 16 bits.
+- Sounds: MP3, as a raw stream (AIL_decompress_ASI) or in a WAVE file (tag 0x55): `mp3.rs`
+  (symphonia). All was silent because LithTech never calls AIL_start_sample: it sets
+  AIL_set_sample_ms_position and calls AIL_resume_sample. In the CD's mss32.dll resume also
+  starts a sample that is done (0x21113e80, status 2), from its position, and AIL_init_sample
+  keeps the user data (0x21113980). Now so in `miles.rs`. Checked with `--audio-out` (levels of
+  menu, briefing, cutscene), not by ear.
+
+Go on here:
+
+- [ ] The keyboard does nothing in the mission. Seen: the engine applies each `rangebind` of
+  autoexec.cfg by IDirectInputDevice::EnumObjects (from 0x4386ba) and we answer without calling
+  the callback (`dinput.rs` KM_DEVICE: `ok`). At the end of its start it writes autoexec.cfg
+  anew, without the bindings it could not apply (10002 -> 6373 bytes); from then on not even
+  `enabledevice "##keyboard"` is in it. To do: EnumObjects for keyboard and mouse
+  (DIDEVICEOBJECTINSTANCEA: the keys with their DIK as offset, x/y/z axis, "Button 0"...), look
+  at what the callback reads, SetDataFormat with the engine's own format; then take
+  autoexec.cfg from CD 1 (`Game/autoexec.cfg`) again: the one in game_files is without bindings.
+- [ ] The fog is missing in some runs (snow scene of the first cutscene: blue fog in most runs,
+  none and glaring snow in others, with the same build). Cause not known.
+- [ ] With `--background` the window's display changed to the main one (480 Hz) in some runs.
+- [ ] AIL_open_stream (0: not opened), 3D samples' resume and offset: made, not seen used.
 
 ### For recomp_kit (general, made here)
+
+- `dxt.rs` and FourCC surfaces, `mp3.rs`, Miles: resume from a position, user data over init,
+  decoded files kept by content with a limit, AIL_set_3D_sample_distances@12.
 
 - Direct3D 7 over the Direct3D 6 device, untransformed vertices, `Game::d3d_pixel_shift`,
   the Miles additions, the imports above, `--trace-api=<parts>`.

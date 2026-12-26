@@ -29,6 +29,9 @@ ab_glyph = "0.2"
 ttf-parser = "0.25"
 # the CD music, kept as Ogg Vorbis in game_files/Music (`music.rs`)
 vorbis_rs = { version = "0.5.6", default-features = false }
+# MP3 sounds (`mp3.rs`; MPL-2.0)
+symphonia-core = "0.6.1"
+symphonia-bundle-mp3 = "0.6.1"
 
 [target.'cfg(windows)'.dependencies]
 # DualSense pads over HID (its pure-Rust Windows backend)

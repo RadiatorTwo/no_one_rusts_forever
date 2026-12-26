@@ -14,7 +14,7 @@
 //! drawn by GL instead (`d3d::blit`), and a flip of such a picture shows it from the GPU.
 
 use super::user32::{DESKTOP_H, DESKTOP_W};
-use super::{Import, alloc, arg, com_new, free, guest_call, log, mem, new_cstr};
+use super::{Import, alloc, arg, com_new, dxt, free, guest_call, log, mem, new_cstr};
 use recomp::rt::Cpu;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -26,6 +26,9 @@ const E_NOINTERFACE: u32 = 0x8000_4002;
 const DDERR_INVALIDPARAMS: u32 = 0x8007_0057;
 const DDERR_NOTFOUND: u32 = 0x8876_00ff;
 const DDERR_GENERIC: u32 = 0x8000_4005;
+const DDERR_INVALIDPIXELFORMAT: u32 = 0x8876_0091;
+// DDPIXELFORMAT flags
+const DDPF_FOURCC: u32 = 4;
 
 // DDSURFACEDESC flags
 const DDSD_CAPS: u32 = 1;
@@ -38,6 +41,7 @@ const DDSD_PIXELFORMAT: u32 = 0x1000;
 const DDSD_CKSRCBLT: u32 = 0x10000;
 const DDSD_MIPMAPCOUNT: u32 = 0x20000;
 const DDSD_REFRESHRATE: u32 = 0x40000;
+const DDSD_LINEARSIZE: u32 = 0x80000;
 // DDSCAPS
 const DDSCAPS_BACKBUFFER: u32 = 4;
 const DDSCAPS_COMPLEX: u32 = 8;
@@ -62,7 +66,8 @@ struct Surface {
     h: u32,
     pitch: u32,
     bpp: u32,
-    /// DDPIXELFORMAT flags and the red, green, blue, alpha masks
+    /// DDPIXELFORMAT flags and the red, green, blue, alpha masks; a compressed surface:
+    /// DDPF_FOURCC and the code (`fourcc`), `bpp` 0, `pitch` the bytes of a row of blocks
     fmt: [u32; 5],
     pixels: u32,
     caps: u32,
@@ -390,6 +395,21 @@ fn fmt_for(bpp: u32) -> [u32; 5] {
     }
 }
 
+/// The code of a compressed format (`dxt`), None for pixels with masks or a palette.
+pub fn fourcc(fmt: &[u32; 5]) -> Option<u32> {
+    (fmt[0] == DDPF_FOURCC).then_some(fmt[1])
+}
+
+impl Surface {
+    /// The bytes of its pixels.
+    fn bytes(&self) -> u32 {
+        match fourcc(&self.fmt) {
+            Some(code) => dxt::size(self.w, self.h, code),
+            None => self.pitch * self.h,
+        }
+    }
+}
+
 /// What Direct3D needs to know of a surface.
 pub struct Info {
     pub w: u32,
@@ -479,10 +499,10 @@ pub fn load(dst: u32, src: u32) -> bool {
     let mut d = dd();
     let (mut a, mut b) = (dst, src);
     while let (Some(t), Some(s)) = (d.surfaces.get(&a), d.surfaces.get(&b)) {
-        if t.pitch * t.h != s.pitch * s.h {
+        if t.bytes() != s.bytes() || fourcc(&t.fmt) != fourcc(&s.fmt) {
             return false;
         }
-        let px = mem().slice(s.pixels, (s.pitch * s.h) as usize).to_vec();
+        let px = mem().slice(s.pixels, s.bytes() as usize).to_vec();
         mem().slice(t.pixels, px.len()).copy_from_slice(&px);
         let (ck, pal) = (s.ckey, s.palette);
         let (na, nb) = (t.mip, s.mip);
@@ -498,8 +518,14 @@ pub fn load(dst: u32, src: u32) -> bool {
 }
 
 fn new_surface(d: &mut DirectDraw, w: u32, h: u32, bpp: u32, fmt: [u32; 5], caps: u32) -> u32 {
-    let pitch = (w * bpp.max(8) / 8 + 7) & !7;
-    let pixels = alloc(pitch * h.max(1));
+    let (pitch, bytes) = match fourcc(&fmt) {
+        Some(code) => (dxt::row_bytes(w, code), dxt::size(w, h, code)),
+        None => {
+            let pitch = (w * bpp.max(8) / 8 + 7) & !7;
+            (pitch, pitch * h.max(1))
+        }
+    };
+    let pixels = alloc(bytes);
     let obj = com_new(SURFACE, 0);
     d.surfaces.insert(
         obj,
@@ -589,9 +615,16 @@ fn dd_create_surface(c: &mut Cpu) -> u32 {
                 m.rd32(pf + 0x18),
                 m.rd32(pf + 0x1c),
             ];
+            let code = m.rd32(pf + 8);
+            // the code counts, whatever else the flags say (NOLF leaves DDPF_RGB set beside it)
+            if fmt[0] & DDPF_FOURCC != 0 && dxt::block_bytes(code).is_none() {
+                log!("CreateSurface: FourCC {:?} is not supported", code.to_le_bytes().map(char::from));
+                return DDERR_INVALIDPIXELFORMAT;
+            }
             // 24 and 32 bits as asked (a game may load TGA pictures into such surfaces in
             // system memory); a depth without its masks gets ours
             match m.rd32(pf + 0xc) {
+                _ if fmt[0] & DDPF_FOURCC != 0 => (0, [DDPF_FOURCC, code, 0, 0, 0]),
                 b @ (16 | 24 | 32) if fmt[1] | fmt[2] | fmt[3] != 0 => (b, fmt),
                 b @ (8 | 16 | 24 | 32) => (b, fmt_for(b)),
                 _ => (16, RGB555),
@@ -671,7 +704,10 @@ fn pixel_format(p: u32, bpp: u32, fmt: [u32; 5]) {
     m.slice(p, 32).fill(0);
     m.wr32(p, 32);
     m.wr32(p + 0xc, bpp);
-    if bpp == 8 {
+    if let Some(code) = fourcc(&fmt) {
+        m.wr32(p + 4, DDPF_FOURCC);
+        m.wr32(p + 8, code);
+    } else if bpp == 8 {
         m.wr32(p + 4, 0x60); // DDPF_RGB | DDPF_PALETTEINDEXED8
     } else {
         m.wr32(p + 4, fmt[0]);
@@ -1030,6 +1066,9 @@ fn clip(dst: &Surface, src: Option<&Surface>, d: &mut [i32; 4], s: &mut [i32; 4]
 }
 
 fn fill(s: &Surface, r: [i32; 4], color: u32) {
+    if fourcc(&s.fmt).is_some() {
+        return;
+    }
     let m = mem();
     let x0 = r[0].clamp(0, s.w as i32) as u32;
     let x1 = r[2].clamp(0, s.w as i32) as u32;
@@ -1069,12 +1108,53 @@ fn put(m: &recomp::rt::Memory, row: u32, x: u32, bpp: u32, v: u32) {
     }
 }
 
+/// A texel (red in the low byte, alpha in the high one) in a format of masks, rounded.
+fn pack(px: u32, fmt: &[u32; 5]) -> u32 {
+    let alpha = if fmt[0] & 1 != 0 { fmt[4] } else { 0 };
+    [fmt[1], fmt[2], fmt[3], alpha]
+        .iter()
+        .enumerate()
+        .filter(|(_, mask)| **mask != 0)
+        .fold(0, |v, (k, mask)| {
+            let most = (mask >> mask.trailing_zeros()) as u64;
+            let c = (px >> (8 * k) & 255) as u64;
+            v | (((c * most + 127) / 255) as u32) << mask.trailing_zeros()
+        })
+}
+
 /// Copy src rectangle `sr` to dst rectangle `dr` (stretched if the sizes differ), skipping
 /// source pixels inside the colour key range.
 fn copy(dst: &Surface, src: &Surface, dr: [i32; 4], sr: [i32; 4], key: Option<(u32, u32)>) {
     let m = mem();
     let (dw, dh, sw, sh) = (dr[2] - dr[0], dr[3] - dr[1], sr[2] - sr[0], sr[3] - sr[1]);
     if dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 {
+        return;
+    }
+    if fourcc(&dst.fmt).is_some() {
+        if fourcc(&src.fmt) == fourcc(&dst.fmt) && src.bytes() == dst.bytes() {
+            let px = m.slice(src.pixels, src.bytes() as usize).to_vec();
+            m.slice(dst.pixels, px.len()).copy_from_slice(&px);
+        } else {
+            log!("warn: Blt into a compressed surface of another format or size is not done");
+        }
+        return;
+    }
+    if let Some(code) = fourcc(&src.fmt) {
+        let px = dxt::decode(m.slice(src.pixels, src.bytes() as usize), src.w, src.h, code);
+        for y in 0..dh {
+            let (sy, dy) = (sr[1] + y * sh / dh, dr[1] + y);
+            for x in 0..dw {
+                let (sx, dx) = (sr[0] + x * sw / dw, dr[0] + x);
+                if (0..src.w as i32).contains(&sx)
+                    && (0..src.h as i32).contains(&sy)
+                    && (0..dst.w as i32).contains(&dx)
+                    && (0..dst.h as i32).contains(&dy)
+                {
+                    let v = pack(px[sy as usize * src.w as usize + sx as usize], &dst.fmt);
+                    put(m, dst.pixels + dy as u32 * dst.pitch, dx as u32, dst.bpp, v);
+                }
+            }
+        }
         return;
     }
     let bytes = (src.bpp / 8) as i32;
@@ -1337,8 +1417,13 @@ fn surface_desc(d: &DirectDraw, k: u32, p: u32, pixels: Option<u32>) {
     let size = desc_size(p);
     m.slice(p, size as usize).fill(0);
     m.wr32(p, size);
+    // dwPitch or, of a compressed surface in the same place, dwLinearSize
+    let (size_flag, size) = match fourcc(&s.fmt) {
+        Some(_) => (DDSD_LINEARSIZE, s.bytes()),
+        None => (DDSD_PITCH, s.pitch),
+    };
     let mut flags =
-        DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT | DDSD_LPSURFACE;
+        DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | size_flag | DDSD_PIXELFORMAT | DDSD_LPSURFACE;
     if s.back != 0 && s.caps & DDSCAPS_PRIMARYSURFACE != 0 {
         flags |= DDSD_BACKBUFFERCOUNT;
         m.wr32(p + 0x14, 1);
@@ -1351,7 +1436,7 @@ fn surface_desc(d: &DirectDraw, k: u32, p: u32, pixels: Option<u32>) {
     m.wr32(p + 4, flags);
     m.wr32(p + 8, s.h);
     m.wr32(p + 0xc, s.w);
-    m.wr32(p + 0x10, s.pitch);
+    m.wr32(p + 0x10, size);
     if s.mip != 0 {
         flags |= DDSD_MIPMAPCOUNT;
         let mut n = 1;
@@ -1394,7 +1479,12 @@ fn s_lock(c: &mut Cpu) -> u32 {
         return DDERR_INVALIDPARAMS;
     };
     let at = r.map_or(s.pixels, |r| {
-        s.pixels + r[1] as u32 * s.pitch + r[0] as u32 * s.bpp / 8
+        let (x, y) = (r[0] as u32, r[1] as u32);
+        s.pixels
+            + match fourcc(&s.fmt) {
+                Some(code) => y / 4 * s.pitch + x / 4 * dxt::block_bytes(code).unwrap_or(0),
+                None => y * s.pitch + x * s.bpp / 8,
+            }
     });
     surface_desc(&d, this, desc, Some(at));
     OK
@@ -1766,6 +1856,37 @@ mod tests {
         m.wr16(info(a).unwrap().pixels, 0x7c00);
         assert_eq!(call(s_blt, &[b, 0, a, 0, 0, 0]), OK);
         assert_eq!(m.rd32(info(b).unwrap().pixels), 0xff_0000);
+
+        // compressed, as NOLF's renderer asks: DDPF_RGB left beside the code. Its descriptor
+        // gives the size in blocks (the game compares it), a blit onto a texture decodes it
+        let dxt1 = |call: &mut dyn FnMut(fn(&mut Cpu) -> u32, &[u32]) -> u32, code: u32| {
+            m.slice(desc, 124).fill(0);
+            m.wr32(desc, 124);
+            m.wr32(desc + 4, DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT);
+            m.wr32(desc + 8, 32);
+            m.wr32(desc + 0xc, 64);
+            m.wr32(desc + 0x48, 32);
+            m.wr32(desc + 0x48 + 4, 0x40 | DDPF_FOURCC);
+            m.wr32(desc + 0x48 + 8, code);
+            m.wr32(desc + 0x68, DDSCAPS_TEXTURE);
+            call(dd_create_surface, &[0, desc, out, 0])
+        };
+        assert_eq!(dxt1(&mut call, dxt::DXT1), OK);
+        let z = m.rd32(out);
+        assert_eq!(call(s_lock, &[z, 0, desc, 0, 0]), OK);
+        assert_eq!(m.rd32(desc + 0x10), 64 * 32 / 2);
+        assert_eq!(m.rd32(desc + 4) & (DDSD_PITCH | DDSD_LINEARSIZE), DDSD_LINEARSIZE);
+        assert_eq!((m.rd32(desc + 0x4c), m.rd32(desc + 0x50)), (DDPF_FOURCC, dxt::DXT1));
+        let blocks = m.rd32(desc + 0x24);
+        m.slice(blocks, 64 * 32 / 2).fill(0);
+        m.wr32(blocks, 0x07e0); // the first block green
+        call(s_unlock, &[z, 0]);
+        assert_eq!(call(s_blt, &[tex, 0, z, 0, 0x10, 0]), OK);
+        assert_eq!((m.rd16(pixels), m.rd16(pixels + 2 * 4)), (0x07e0, 0));
+        assert_eq!(dxt1(&mut call, u32::from_le_bytes(*b"YUY2")), DDERR_INVALIDPIXELFORMAT);
+        // alpha and colour into 1555 and 4444
+        assert_eq!(pack(0x80ff_0000, &[0x41, 0x7c00, 0x3e0, 0x1f, 0x8000]), 0x801f);
+        assert_eq!(pack(0x1100_00ff, &[0x41, 0xf00, 0xf0, 0xf, 0xf000]), 0x1f00);
 
         // a released texture takes its levels with it
         let n = dd().surfaces.len();

@@ -59,6 +59,8 @@ struct Sample {
     pan: u32,
     /// 0: for ever, else times played
     loop_count: u32,
+    /// where AIL_resume_sample begins in the data (bytes): AIL_set_sample_ms_position
+    from: u32,
     status: u32,
     /// a 3D sample: its place and distances (max front, min front, max back, min back: the
     /// front pair for places ahead of the listener, z >= 0), and the distances' words as the
@@ -92,6 +94,7 @@ impl Sample {
             volume: 127,
             pan: 64,
             loop_count: 1,
+            from: 0,
             status: SMP_DONE,
             three_d,
             pos: [0.0; 3],
@@ -144,6 +147,7 @@ impl Sample {
                 } else {
                     self.loop_count - 1
                 },
+                from: self.from,
             },
         );
     }
@@ -335,8 +339,68 @@ fn mem_free_lock(c: &mut Cpu) -> u32 {
 /// A sample file's sound, ready to play: (data, bytes, rate, channels, bits).
 type Sound = (u32, u32, u32, u32, u32);
 
-/// Decoded ADPCM files by their guest address and size (the game keeps them loaded).
-static DECODED: Mutex<BTreeMap<(u32, u32), Sound>> = Mutex::new(BTreeMap::new());
+/// Decoded ADPCM and MPEG files by what they hold (a hash) and their size: a game loads other
+/// files where freed ones were.
+static DECODED: Mutex<BTreeMap<(u64, u32), Sound>> = Mutex::new(BTreeMap::new());
+
+/// The bytes of decoded files kept for their next use.
+const DECODED_MOST: u32 = 48 << 20;
+
+fn hash(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write(bytes);
+    h.finish()
+}
+
+/// Free decoded files no sample holds, until at most `most` bytes are left.
+fn trim_decoded(most: u32) {
+    let used: Vec<u32> = SAMPLES.lock().unwrap().values().map(|s| s.data).collect();
+    let mut decoded = DECODED.lock().unwrap();
+    let mut total: u32 = decoded.values().map(|s| s.1).sum();
+    decoded.retain(|_, s| {
+        let keep = total <= most || used.contains(&s.0);
+        if !keep {
+            total -= s.1;
+            free(s.0);
+        }
+        keep
+    });
+}
+
+/// 16-bit samples as bytes.
+fn pcm_bytes(pcm: &[i16]) -> Vec<u8> {
+    pcm.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+/// A RIFF/WAVE file of 16-bit PCM in a block the game frees with AIL_mem_free_lock; its
+/// address and size go to `out` and `out_size`.
+fn give_wave(pcm: &[i16], rate: u32, channels: u32, out: u32, out_size: u32) {
+    let n = 2 * pcm.len() as u32;
+    let mut file = Vec::with_capacity(44 + n as usize);
+    file.extend_from_slice(b"RIFF");
+    file.extend_from_slice(&(36 + n).to_le_bytes());
+    file.extend_from_slice(b"WAVEfmt ");
+    file.extend_from_slice(&16u32.to_le_bytes());
+    file.extend_from_slice(&1u16.to_le_bytes());
+    file.extend_from_slice(&(channels as u16).to_le_bytes());
+    file.extend_from_slice(&rate.to_le_bytes());
+    file.extend_from_slice(&(rate * 2 * channels).to_le_bytes());
+    file.extend_from_slice(&(2 * channels as u16).to_le_bytes());
+    file.extend_from_slice(&16u16.to_le_bytes());
+    file.extend_from_slice(b"data");
+    file.extend_from_slice(&n.to_le_bytes());
+    file.extend_from_slice(&pcm_bytes(pcm));
+    let p = alloc(file.len() as u32);
+    let m = mem();
+    m.slice(p, file.len()).copy_from_slice(&file);
+    if out != 0 {
+        m.wr32(out, p);
+    }
+    if out_size != 0 {
+        m.wr32(out_size, file.len() as u32);
+    }
+}
 
 /// The sound of a RIFF/WAVE file at `p`; None if it is none we can play.
 fn wave_file(p: u32) -> Option<Sound> {
@@ -363,25 +427,37 @@ fn wave_file(p: u32) -> Option<Sound> {
     let bits = m.rd16(f + 14) as u32;
     match tag {
         1 => Some((data, bytes, rate, channels, if bits == 8 { 8 } else { 16 })),
-        0x11 | 2 => {
-            if let Some(&s) = DECODED.lock().unwrap().get(&(p, size)) {
+        // 0x55: an MP3 stream, 0x50: layer 1 or 2
+        0x11 | 2 | 0x55 | 0x50 => {
+            let raw = m.slice(data, bytes as usize).to_vec();
+            let key = (hash(&raw), size);
+            if let Some(&s) = DECODED.lock().unwrap().get(&key) {
                 return Some(s);
             }
-            let raw = m.slice(data, bytes as usize).to_vec();
-            let pcm = if tag == 2 {
-                super::adpcm::Format::parse(m.slice(f, flen as usize))?.decode(&raw)
-            } else {
-                let align = m.rd16(f + 12) as usize;
-                ima_decode(&raw, align, channels as usize)
+            let (pcm, rate, channels) = match tag {
+                2 => {
+                    let f = super::adpcm::Format::parse(m.slice(f, flen as usize))?;
+                    (f.decode(&raw), rate, channels)
+                }
+                0x11 => {
+                    let align = m.rd16(f + 12) as usize;
+                    (ima_decode(&raw, align, channels as usize), rate, channels)
+                }
+                _ => {
+                    let Some(p) = super::mp3::decode(&raw) else {
+                        log!("warn: Miles sample file: {bytes} bytes of MPEG audio not decoded");
+                        return None;
+                    };
+                    (p.samples, p.rate, p.channels)
+                }
             };
-            let n = (pcm.len() * 2) as u32;
+            trim_decoded(DECODED_MOST);
+            let bytes = pcm_bytes(&pcm);
+            let n = bytes.len() as u32;
             let out = alloc(n.max(2));
-            let o = m.slice(out, n as usize);
-            for (k, s) in pcm.iter().enumerate() {
-                o[2 * k..2 * k + 2].copy_from_slice(&s.to_le_bytes());
-            }
+            m.slice(out, bytes.len()).copy_from_slice(&bytes);
             let s = (out, n, rate, channels, 16);
-            DECODED.lock().unwrap().insert((p, size), s);
+            DECODED.lock().unwrap().insert(key, s);
             Some(s)
         }
         _ => {
@@ -504,7 +580,13 @@ fn release_sample_handle(c: &mut Cpu) -> u32 {
 fn init_sample(c: &mut Cpu) -> u32 {
     let h = arg(c, 0);
     super::dsound::sample_end(h);
-    with_sample(h, |s| *s = Sample::new(s.three_d));
+    // the user data stays (mss32.dll: the game finds its own sound of the handle by it)
+    with_sample(h, |s| {
+        *s = Sample {
+            user: s.user,
+            ..Sample::new(s.three_d)
+        }
+    });
     0
 }
 
@@ -696,39 +778,31 @@ fn decompress_adpcm(c: &mut Cpu) -> u32 {
     let m = mem();
     let raw = m.slice(data, bytes as usize).to_vec();
     let pcm = ima_decode(&raw, block as usize, channels as usize);
-    let n = 2 * pcm.len() as u32;
-    let mut file = Vec::with_capacity(44 + n as usize);
-    file.extend_from_slice(b"RIFF");
-    file.extend_from_slice(&(36 + n).to_le_bytes());
-    file.extend_from_slice(b"WAVEfmt ");
-    file.extend_from_slice(&16u32.to_le_bytes());
-    file.extend_from_slice(&1u16.to_le_bytes());
-    file.extend_from_slice(&(channels as u16).to_le_bytes());
-    file.extend_from_slice(&rate.to_le_bytes());
-    file.extend_from_slice(&(rate * 2 * channels).to_le_bytes());
-    file.extend_from_slice(&(2 * channels as u16).to_le_bytes());
-    file.extend_from_slice(&16u16.to_le_bytes());
-    file.extend_from_slice(b"data");
-    file.extend_from_slice(&n.to_le_bytes());
-    for s in pcm {
-        file.extend_from_slice(&s.to_le_bytes());
-    }
-    let p = alloc(file.len() as u32);
-    m.slice(p, file.len()).copy_from_slice(&file);
-    if out != 0 {
-        m.wr32(out, p);
-    }
-    if out_size != 0 {
-        m.wr32(out_size, file.len() as u32);
-    }
+    give_wave(&pcm, rate, channels, out, out_size);
     1
 }
 
-/// AIL_decompress_ASI(file, size, extension, &out, &out size, callback): MPEG audio is not
-/// decoded yet.
+/// AIL_decompress_ASI(data, size, extension, &out, &out size, callback): MPEG audio (the only
+/// kind of ASI codec Miles came with here) as a 16-bit PCM RIFF/WAVE file in a block of
+/// AIL_mem_alloc_lock's; 1 when done.
 fn decompress_asi(c: &mut Cpu) -> u32 {
-    log!("warn: AIL_decompress_ASI({}): not decoded", super::cstr(arg(c, 2)));
-    0
+    let (data, bytes, out, out_size) = (arg(c, 0), arg(c, 1), arg(c, 3), arg(c, 4));
+    let raw = mem().slice(data, bytes as usize).to_vec();
+    let Some(p) = super::mp3::decode(&raw) else {
+        log!(
+            "warn: AIL_decompress_ASI({}): {bytes} bytes not decoded",
+            super::cstr(arg(c, 2))
+        );
+        return 0;
+    };
+    ail_log!(
+        "AIL_decompress_ASI: {bytes} bytes -> {} samples, {} Hz, {} ch",
+        p.samples.len() / p.channels as usize,
+        p.rate,
+        p.channels
+    );
+    give_wave(&p.samples, p.rate, p.channels, out, out_size);
+    1
 }
 
 /// AIL_open_stream(driver, file name, memory): streams are not played yet (0: not opened).
@@ -752,6 +826,15 @@ fn set_3d_sample_distances(c: &mut Cpu) -> u32 {
     0
 }
 
+/// AIL_set_3D_sample_distances(S, max, min), as Miles 6 has it: the same on every side.
+fn set_3d_sample_distances_6(c: &mut Cpu) -> u32 {
+    let h = arg(c, 0);
+    let raw = [arg(c, 1), arg(c, 2), arg(c, 1), arg(c, 2)];
+    with_sample(h, |s| (s.dist, s.dist_raw) = (raw.map(distance), raw));
+    changed(h);
+    0
+}
+
 /// AIL_3D_sample_distances(S, &max front, &min front, &max back, &min back): the words the
 /// game set.
 fn sample_3d_distances(c: &mut Cpu) -> u32 {
@@ -771,6 +854,7 @@ fn start_sample(c: &mut Cpu) -> u32 {
     let h = arg(c, 0);
     let s = with_sample(h, |s| {
         s.status = SMP_PLAYING;
+        s.from = 0;
         s.clone()
     });
     if let Some(s) = s {
@@ -800,18 +884,48 @@ fn stop_sample(c: &mut Cpu) -> u32 {
     0
 }
 
+/// AIL_resume_sample(S): a stopped sample goes on; one that is done or was only just given its
+/// data plays from its position (mss32.dll 6: status 8 or 2). LithTech starts every sound so,
+/// after AIL_set_sample_ms_position, and never calls AIL_start_sample.
 fn resume_sample(c: &mut Cpu) -> u32 {
     let h = arg(c, 0);
-    let stopped = with_sample(h, |s| {
-        let was = s.status == SMP_STOPPED;
-        if was {
+    let before = status(h);
+    if before != SMP_STOPPED && before != SMP_DONE {
+        return 0;
+    }
+    let s = with_sample(h, |s| {
+        if before == SMP_STOPPED || s.data != 0 && s.bytes != 0 {
             s.status = SMP_PLAYING;
         }
-        was
+        s.clone()
     });
-    if stopped == Some(true) {
+    if before == SMP_STOPPED {
         super::dsound::sample_pause(h, false);
+    } else if let Some(s) = s {
+        ail_log!("AIL_resume_sample({h:#x}): from {} of {} bytes at {:#x}", s.from, s.bytes, s.data);
+        s.start(h);
     }
+    0
+}
+
+/// AIL_set_sample_ms_position(S, ms): from the start of the data.
+fn set_sample_ms_position(c: &mut Cpu) -> u32 {
+    let (h, ms) = (arg(c, 0), arg(c, 1));
+    let at = with_sample(h, |s| {
+        let block = s.channels * s.bits / 8;
+        let frame = s.rate as u64 * ms as u64 / 1000;
+        s.from = (frame * block as u64).min(s.bytes as u64) as u32;
+        s.from
+    });
+    super::dsound::sample_seek(h, at.unwrap_or(0));
+    0
+}
+
+/// AIL_set_3D_sample_offset(S, bytes)
+fn set_3d_sample_offset(c: &mut Cpu) -> u32 {
+    let (h, at) = (arg(c, 0), arg(c, 1));
+    with_sample(h, |s| s.from = at.min(s.bytes));
+    super::dsound::sample_seek(h, at);
     0
 }
 
@@ -823,7 +937,11 @@ fn end_sample(c: &mut Cpu) -> u32 {
 }
 
 fn sample_status(c: &mut Cpu) -> u32 {
-    let h = arg(c, 0);
+    status(arg(c, 0))
+}
+
+/// A sample's status now: one played to its end is done.
+fn status(h: u32) -> u32 {
     let st = with_sample(h, |s| s.status).unwrap_or(SMP_FREE);
     if st == SMP_PLAYING && !super::dsound::sample_playing(h) {
         with_sample(h, |s| s.status = SMP_DONE);
@@ -1151,6 +1269,7 @@ pub const IMPORTS: &[Import] = &[
     ("_AIL_set_3D_sample_volume@8", 2, set_sample_volume),
     ("_AIL_set_3D_sample_loop_count@8", 2, set_sample_loop_count),
     ("_AIL_set_3D_sample_distances@20", 5, set_3d_sample_distances),
+    ("_AIL_set_3D_sample_distances@12", 3, set_3d_sample_distances_6),
     ("_AIL_3D_sample_distances@20", 5, sample_3d_distances),
     ("_AIL_set_3D_position@16", 4, set_3d_position),
     ("_AIL_start_3D_sample@4", 1, start_sample),
@@ -1190,8 +1309,8 @@ pub const IMPORTS: &[Import] = &[
     // a part of the sample to loop, a place to start from: the whole sample from its start
     ("_AIL_set_sample_loop_block@12", 3, nothing),
     ("_AIL_set_3D_sample_loop_block@12", 3, nothing),
-    ("_AIL_set_sample_ms_position@8", 2, nothing),
-    ("_AIL_set_3D_sample_offset@8", 2, nothing),
+    ("_AIL_set_sample_ms_position@8", 2, set_sample_ms_position),
+    ("_AIL_set_3D_sample_offset@8", 2, set_3d_sample_offset),
     // reverb and filters (the .flt files): none
     ("_AIL_set_sample_reverb@16", 4, nothing),
     ("_AIL_set_sample_processor@12", 3, nothing),
@@ -1301,6 +1420,30 @@ mod tests {
         assert_eq!(call(sample_status, &[s]), SMP_PLAYING);
         let out = super::super::dsound::mix_now(LATE + 100, RATE);
         assert!(out[LATE..].iter().all(|f| near(f[0], 0.5) && near(f[1], 0.0)), "{:?}", &out[LATE..LATE + 4]);
+        assert_eq!(call(sample_status, &[s]), SMP_DONE);
+        super::super::dsound::mix_now(LATE, RATE);
+
+        // LithTech's way: the data by its address, a position, then resume, never start; the
+        // user data stays over init. 25 of the 100 frames in, 75 are left
+        call(set_sample_user_data, &[s, 0, 0x1234]);
+        call(init_sample, &[s]);
+        assert_eq!(call(sample_user_data, &[s, 0]), 0x1234);
+        call(resume_sample, &[s]);
+        assert_eq!(call(sample_status, &[s]), SMP_DONE, "no data yet");
+        let data = alloc(100);
+        m.slice(data, 100).fill(0xc0);
+        call(set_sample_type, &[s, 0, 0]);
+        call(set_sample_pan, &[s, 0]);
+        call(set_sample_address, &[s, data, 100]);
+        call(set_sample_playback_rate, &[s, 1000]);
+        call(set_sample_ms_position, &[s, 25]);
+        assert_eq!(with_sample(s, |s| s.from), Some(25));
+        call(set_sample_playback_rate, &[s, RATE]);
+        call(resume_sample, &[s]);
+        assert_eq!(call(sample_status, &[s]), SMP_PLAYING);
+        let out = super::super::dsound::mix_now(LATE + 90, RATE);
+        assert!(near(out[LATE][0], 0.5) && near(out[LATE + 74][0], 0.5));
+        assert!(near(out[LATE + 76][0], 0.0));
         assert_eq!(call(sample_status, &[s]), SMP_DONE);
         super::super::dsound::mix_now(LATE, RATE);
 

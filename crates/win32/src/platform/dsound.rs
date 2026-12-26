@@ -1232,6 +1232,8 @@ pub struct Sample {
     pub gain: [f32; 2],
     /// times to play it after the first (u32::MAX: for ever)
     pub loops: u32,
+    /// where in the data to begin (bytes)
+    pub from: u32,
 }
 
 /// Start (or restart) the voice `key` (a guest address nothing else uses as a key).
@@ -1250,6 +1252,7 @@ pub fn sample_start(key: u32, s: &Sample) {
             signed8: s.signed8,
             linear: Some(s.gain),
             loops: if looping { 0 } else { s.loops },
+            pos: (s.from / fmt.block().max(1)) as f64,
             ..Voice::new(s.data, s.bytes, fmt)
         },
     );
@@ -1282,6 +1285,13 @@ pub fn sample_update(key: u32, gain: [f32; 2], rate: u32) {
 pub fn sample_pause(key: u32, paused: bool) {
     if let Some(v) = mixer().voices.get_mut(&key) {
         v.playing = !paused;
+    }
+}
+
+/// Go on at another place in the voice's data (bytes).
+pub fn sample_seek(key: u32, to: u32) {
+    if let Some(v) = mixer().voices.get_mut(&key) {
+        v.pos = (to / v.fmt.block().max(1)) as f64;
     }
 }
 
