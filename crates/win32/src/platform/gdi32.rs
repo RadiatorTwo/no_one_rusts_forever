@@ -163,6 +163,7 @@ fn create_bitmap_indirect(c: &mut Cpu) -> u32 {
 /// A device context's state. Objects 0: the defaults.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Dc {
+    surface: bool,
     pub bitmap: u32,
     pub brush: u32,
     pub pen: u32,
@@ -194,8 +195,7 @@ pub struct Dib {
     pub h: u32,
     pub stride: u32,
     pub bpp: u32,
-    /// 16 bits a pixel: 565 (else 555)
-    pub g6: bool,
+    pub fmt: [u32; 5],
 }
 
 impl Obj {
@@ -460,17 +460,8 @@ fn rgb_of(c: u32) -> u32 {
 fn dib_get(d: &Dib, x: u32, y: u32) -> u32 {
     let m = mem();
     let a = d.bits + y * d.stride;
-    let e5 = |v: u32| (v << 3) | (v >> 2);
-    let e6 = |v: u32| (v << 2) | (v >> 4);
     match d.bpp {
-        16 => {
-            let v = m.rd16(a + 2 * x) as u32;
-            if d.g6 {
-                e5(v >> 11) << 16 | e6(v >> 5 & 63) << 8 | e5(v & 31)
-            } else {
-                e5(v >> 10 & 31) << 16 | e5(v >> 5 & 31) << 8 | e5(v & 31)
-            }
-        }
+        16 => super::ddraw::to_rgb(m.rd16(a + 2 * x), &d.fmt),
         32 => m.rd32(a + 4 * x) & 0xff_ffff,
         _ => 0,
     }
@@ -644,20 +635,27 @@ fn select_object(c: &mut Cpu) -> u32 {
     }
 }
 
+/// BI_RGB DIBs are always 555 at 16 bits, independent of the display mode.
+fn dib_format(bmi: u32, bpp: u32) -> [u32; 5] {
+    let m = mem();
+    if bpp == 16 && m.rd32(bmi + 16) == 3 {
+        [0x40, m.rd32(bmi + 40), m.rd32(bmi + 44), m.rd32(bmi + 48), 0]
+    } else {
+        super::ddraw::RGB555
+    }
+}
+
 /// CreateDIBSection(dc, BITMAPINFO*, usage, &bits, section, offset): pixels from the guest
 /// heap, rows from the top as the game sees them (a bottom-up DIB is kept top-down too: our
 /// drawing knows no other).
 fn create_dib_section(c: &mut Cpu) -> u32 {
     let (bmi, out) = (arg(c, 1), arg(c, 3));
     let m = mem();
-    let (w, h, bpp, compression) = (
+    let (w, h, bpp) = (
         m.rd32(bmi + 4),
         m.rd32(bmi + 8) as i32,
         m.rd16(bmi + 14) as u32,
-        m.rd32(bmi + 16),
     );
-    // BI_BITFIELDS: the green mask tells 565 from 555
-    let g6 = bpp == 16 && compression == 3 && m.rd32(bmi + 44) == 0x07e0;
     let stride = (w * bpp).div_ceil(32) * 4;
     let bits = super::alloc(stride * h.unsigned_abs());
     if out != 0 {
@@ -669,29 +667,50 @@ fn create_dib_section(c: &mut Cpu) -> u32 {
         h: h.unsigned_abs(),
         stride,
         bpp,
-        g6,
+        fmt: dib_format(bmi, bpp),
     }))
 }
 
-/// The DIB selected into a DC.
+/// DirectDraw uses the surface handle for its DC. Keep selections and text
+/// state until ReleaseDC, resolving pixels at draw time (they can flip).
+pub(super) fn begin_surface_dc(dc: u32) {
+    OBJECTS.lock().unwrap().entry(dc).or_insert(Obj::Dc(Dc {
+        surface: true,
+        ..Dc::new()
+    }));
+}
+
+pub(super) fn end_surface_dc(dc: u32) {
+    let mut objects = OBJECTS.lock().unwrap();
+    if matches!(objects.get(&dc), Some(Obj::Dc(Dc { surface: true, .. }))) {
+        objects.remove(&dc);
+    }
+}
+
+/// A DIB selected into a memory DC or the actual pixels of a DirectDraw DC.
 pub fn dib_of(dc: u32) -> Option<Dib> {
-    match obj(dc)? {
-        Obj::Dc(d) => match obj(d.bitmap)? {
+    let Obj::Dc(d) = obj(dc)? else { return None };
+    if !d.surface {
+        return match obj(d.bitmap)? {
             Obj::Dib(d) => Some(d),
             _ => None,
-        },
-        _ => None,
+        };
     }
+    let s = super::ddraw::info(dc)?;
+    matches!(s.bpp, 16 | 32).then_some(Dib {
+        bits: s.pixels,
+        w: s.w,
+        h: s.h,
+        stride: s.pitch,
+        bpp: s.bpp,
+        fmt: s.fmt,
+    })
 }
 
 /// A COLORREF (0x00BBGGRR) as a pixel of the DIB.
 fn dib_pixel(d: &Dib, c: u32) -> u32 {
-    let (r, g, b) = (c & 0xff, c >> 8 & 0xff, c >> 16 & 0xff);
-    match d.bpp {
-        16 if d.g6 => (r >> 3) << 11 | (g >> 2) << 5 | b >> 3,
-        16 => (r >> 3) << 10 | (g >> 3) << 5 | b >> 3,
-        _ => r << 16 | g << 8 | b,
-    }
+    let rgb = rgb_of(c);
+    if d.bpp == 16 { super::ddraw::from_rgb(rgb, &d.fmt) as u32 } else { rgb }
 }
 
 /// Fill a rectangle of a DIB with `f(old pixel)`.
@@ -891,13 +910,9 @@ fn get_object(c: &mut Cpu) -> u32 {
             m.wr16(p + 36, 1);
             m.wr16(p + 38, d.bpp as u16);
             if d.bpp == 16 {
-                let masks = if d.g6 {
-                    [0xf800, 0x07e0, 0x001f]
-                } else {
-                    [0x7c00, 0x03e0, 0x001f]
-                };
+                let masks = &d.fmt[1..4];
                 m.wr32(p + 40, 3); // BI_BITFIELDS
-                for (k, v) in masks.into_iter().enumerate() {
+                for (k, &v) in masks.iter().enumerate() {
                     m.wr32(p + 64 + 4 * k as u32, v);
                 }
             }
@@ -1080,7 +1095,7 @@ fn set_dibits_to_device(c: &mut Cpu) -> u32 {
 /// A DIB's rectangle `r` (destination x, y, w, h, source x, y, w, h) into a DirectDraw
 /// surface's device context; gives the source rows.
 fn draw_dib(dc: u32, r: [i32; 8], bits: u32, bmi: u32, usage: u32) -> u32 {
-    let Some((pixels, sw, sh, pitch, sbpp)) = super::ddraw::surface_of_dc(dc) else {
+    let Some(dst) = dib_of(dc) else {
         return r[7].unsigned_abs();
     };
     let m = mem();
@@ -1090,6 +1105,8 @@ fn draw_dib(dc: u32, r: [i32; 8], bits: u32, bmi: u32, usage: u32) -> u32 {
         m.rd32(bmi + 8) as i32,
         m.rd16(bmi + 14) as u32,
     );
+    let (sw, sh) = (dst.w, dst.h);
+    let fmt = dib_format(bmi, bpp);
     let used = match m.rd32(bmi + 32) {
         0 if bpp <= 8 => 1 << bpp,
         n => n,
@@ -1141,11 +1158,7 @@ fn draw_dib(dc: u32, r: [i32; 8], bits: u32, bmi: u32, usage: u32) -> u32 {
                 let i = if sx % 2 == 0 { b >> 4 } else { b & 15 };
                 colours.get(i as usize).copied().unwrap_or(0)
             }
-            16 => {
-                let v = m.rd16(p + 2 * sx as u32) as u32;
-                let e = |v: u32| (v << 3) | (v >> 2);
-                e(v >> 10 & 31) << 16 | e(v >> 5 & 31) << 8 | e(v & 31)
-            }
+            16 => super::ddraw::to_rgb(m.rd16(p + 2 * sx as u32), &fmt),
             24 => {
                 let q = p + 3 * sx as u32;
                 (m.rd8(q + 2) as u32) << 16 | (m.rd8(q + 1) as u32) << 8 | m.rd8(q) as u32
@@ -1172,15 +1185,7 @@ fn draw_dib(dc: u32, r: [i32; 8], bits: u32, bmi: u32, usage: u32) -> u32 {
             }
             let sx = xs + (dx as i64 * ws.abs() as i64 / wd.abs() as i64) as i32;
             let rgb = source(sx, sy);
-            let at = pixels + ty as u32 * pitch;
-            match sbpp {
-                16 => {
-                    let v = (rgb >> 19 & 31) << 10 | (rgb >> 11 & 31) << 5 | (rgb >> 3 & 31);
-                    m.wr16(at + 2 * tx as u32, v as u16);
-                }
-                32 => m.wr32(at + 4 * tx as u32, rgb),
-                _ => {}
-            }
+            dib_put(&dst, tx as u32, ty as u32, rgb);
         }
     }
     hs.unsigned_abs()

@@ -140,9 +140,8 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
   a system memory surface with the FourCC (DDPF_RGB left set beside it), compares dwLinearSize
   with the size it expects (0x1003a7e7) and blits it onto a 565/1555/4444 texture. CreateSurface
   gave a 555 surface, so it gave up and tried again at every draw (150000 surfaces a minute).
-  Now `dxt.rs` and FourCC surfaces in `ddraw.rs`; 105 to 190 fps in the mission. DXT is not in
-  EnumTextureFormats yet: with it the renderer would take the textures as they are, without
-  the way over 16 bits.
+  The first fix added `dxt.rs` and FourCC surfaces in `ddraw.rs` (105 to 190 fps in the
+  mission). The renderer now takes DXT textures directly. See item 4 below.
 - Sounds: MP3, as a raw stream (AIL_decompress_ASI) or in a WAVE file (tag 0x55): `mp3.rs`
   (symphonia). All was silent because LithTech never calls AIL_start_sample: it sets
   AIL_set_sample_ms_position and calls AIL_resume_sample. In the CD's mss32.dll resume also
@@ -162,7 +161,7 @@ below. Start there.
   Fixed: Windows showed the window on the main display before it was moved; now it stays
   hidden until it is in place (4 runs before, 4 after). Open: a change of display in the
   middle of a run was not seen again and not explained; independent check still open.
-- [ ] The fog is missing in some runs: item 1 of the state section below.
+- [x] Shared Direct3D device state fixes the intermittent loss of fog. See item 1 below.
 - [ ] AIL_open_stream (0: not opened), 3D samples' resume and offset: made, not seen used.
 
 ### State at the stop (2026-12-26, late evening)
@@ -171,22 +170,22 @@ Everything since commit fb29908 is uncommitted in the working tree. Also fixed:
 `crates/recomp/tests/catch.rs` failed in the debug profile (now `wrapping_sub`).
 Work in this order:
 
-1. **Fog missing** in the snow scene of the first cutscene: 4 of 12 runs without fog (build of
-   20:38), all or nothing for the whole scene. Not the FogEnable line in autoexec.cfg: fog came
-   and went with that line at 0, at 1 and removed. cshell.dll overwrites the value from the
-   world's properties at level load (0x1007a180 -> 0x1007a5d0).
-   Proven in our code: `d3d.rs` keeps the device's state per thread (STATE, about line 1587;
-   FIXED, about line 1069); in Direct3D the state belongs to the device. `d3d.ren` sends fog
-   states only on change and remembers them in global memory (0x100316f1-0x1003174a,
-   0x1008CA8C). While a level loads, a thread of cshell.dll draws the loading screen
-   (0x10041351).
-   Hypothesis, not measured: the states land in the loading thread's STATE and the main thread
-   draws without fog.
-   To do: one state for the device behind a lock (watch out for nested borrows that become
-   deadlocks, and the lock order; GL objects stay per thread); tests that a state set in one
-   thread is seen in another; then at least 8 runs, all with fog; frame rate before and after.
-   Test of the hypothesis without a new build: `"DynamicLoadScreen" "0"` in autoexec.cfg
-   should give fog in every run. Not started.
+1. **Snow scene fog (2026-12-27).** Originally missing in 4 of 12 runs. cshell.dll takes
+   FogEnable from the world at load (0x1007a180 -> 0x1007a5d0). Its loading screen draws on
+   another thread (0x10041351). `d3d.ren` remembers changes globally (0x100316f1-0x1003174a,
+   0x1008CA8C), but our Direct3D state was thread-local.
+   Measured with a temporary trace on 431d89f in `target/fogfix/t5.log`. Thread 10 last set
+   state 28 (FOGENABLE) to 1 at 40364 ms on device 0x12a8fb0. Thread 2 drew at 41657 ms
+   with 0 and never set 1 during the capture (`t5-046194.png`, clear sky). In `t4.log`
+   thread 2 set 1 at 39359 ms and drew with 1 at 39365 ms (`t4-044665.png`, blue fog).
+   `d3d.rs` now shares one locked device, resets it on creation and snapshots state for
+   each draw before entering DirectDraw or GL. GL objects and applied uniforms remain local
+   to each renderer. Cross-thread setters/getters and recreation are covered by a unit test.
+   With a 1280x960 game framebuffer, add (320,240) to the clicks in “The first mission”
+   for the centered 640x480 menu. Omit Space to stay in the snow scene.
+   Both release runs showed fog (`target/fogfix/fixed1-044964.png` and
+   `target/fogfix/fixed2-044436.png`). Commands are in `target/fogfix/runs.txt`.
+   The independent eight-run check and frame rate comparison are still pending.
 
 2. **DirectMusic.** The sequencer (`crates/win32/src/dmusic`) loads all 388 segments (381
    audible, 7 silent and meant to be). The COM objects (`crates/win32/src/platform/dmusic.rs`,
@@ -195,8 +194,11 @@ Work in this order:
    (Silence, MedIntro, Med1, Med2 queued), and MedIntro and Med1 join on the same frame.
    Not verified: the rest of the playlist, the change into a mission, the exit, the sound
    itself. Open:
-   - (a) the findings of the comparison with real DirectMusic (`docs/DIRECTMUSIC.md`, section
-     "Compared with real DirectMusic");
+   - (a) of the findings of the comparison with real DirectMusic (`docs/DIRECTMUSIC.md`,
+     section "Compared with real DirectMusic") only stopping and queueing are left: 1, 2, 15
+     and 17. The engine's others are corrected (2026-12-27): all 46,544 notes without random
+     ranges match (501 did not), the densest second costs about 11.5 ms CPU instead of 100.
+     Not yet heard in the game;
    - (b) the test `platform::dmusic::tests::nested_load_and_player_lifetimes` fails: about
      line 1060 it asks for bank(8, false), a loop longer than the 4-sample test wave;
    - (c) `platform/dmusic.rs` indexes its tables with pointers from the guest and with
@@ -207,20 +209,62 @@ Work in this order:
    The comparison's programs and logs are in `target/dmusic_ref` (git-ignored, with extracted
    music: never commit).
 
-3. **Ammunition counter** (bottom right): the black shadow is right ("8/280"), the yellow text
-   shows "8.280"; elsewhere "00/280" becomes "0/.28/". Some glyphs are taken one place too far
-   to the left in the character set ('.', '/', '0'): the same character is right at one
-   position and wrong at another. Pictures: `target/visual/sheets/ammo_a.png`, `ammo_b.png`.
-   Cause not known. Candidates: character widths of our gdi32 (the engine makes FontData.fnt
-   with it), rounding of floats, blits with a colour key. The search has only begun
-   (`target/re_picture`).
+3. **Ammunition counter fixed (2026-12-27).** cshell.dll 0x1009de9b-0x1009df23 draws
+   `%d/%d` using [0x1011b458] for the shadow and [0x1011b45c] for the yellow text.
+   lithtech.exe 0x45d504 truncates v * (2^bits - 1) / 255. In 555 the (8,8,8) pixels
+   in column 12 of NUMBERFONTFORE.PCX became black. The scanner at 0x100ed4b0 took
+   that column for a separator inside the double quote and shifted the following glyphs.
+   In 565 the same pixels give (0,4,0). NOLF now requests 565 for unformatted surfaces.
+   The US CD directories and both REZ indexes contain no FontData.fnt. Game::prepare
+   removes only the generated 1.01 cache with the known split (foreground offsets
+   0,7,12,17). The scratch game rebuilt it with 0,7,17,34. The second run kept its file ID
+   and SHA-256 and logged no cache writes. The offsets and widths of the slash and
+   all ten digits match the shadow. Enlarged screenshots in `target/pic565/sheet-final-135000-True.png`
+   show the same glyphs in both layers for 10/390, 9/391, 8/392, 7/393 and 6/394.
 
-4. **Colours.** The light of a shot turns a near wall pink with stripes
-   (`target/visual/shots/p4/159720.png`, `p5/135061.png`), and plain walls show faint green
-   and purple diagonal bands from near (`p2/146092.png`). Hypothesis: rounding of the 16-bit
-   textures to which the DXT textures are converted. To check: offering DXT and 8888 in
-   EnumTextureFormats; `dxt.rs` and the conversions in `ddraw.rs`; the format of light maps
-   and dynamic lights.
+4. **Colours and DXT (2026-12-27).** Reverse engineering traced the green and purple
+   bands to the original DXT1 blocks in MT0414.DTX. The pink muzzle light comes from
+   FX.TXT DLightFX3 and d3d.ren's 2c - 255 at 0x1006b34a. This rules out 16-bit
+   display rounding as the main cause. The muzzle light itself is left as authored.
+   With S3TCEnable, d3d.ren enumerates formats at 0x1003adfb, selects at 0x10037ef0
+   and uses them at 0x100385a0. Size checks at 0x1003a684 and 0x1003a7e7 use the size
+   from 0x10079e30, which the reverse engineer found agrees with dxt::size for all
+   2610 DXT textures. NOLF now advertises DXT1/3/5. In `target/pic565/final.log`,
+   `--dxt-log` recorded 126 DXT1, 5 DXT3 and 6 DXT5 native GL uploads with one
+   to four authored levels. Reviewed the splash, menus, briefing, snowy scene with
+   blue fog, hall, shots and Escape menu. No channel swaps or unwanted colour cast
+   seen. Commands and screenshots are in `target/pic565/` (runs.txt, final-*.png).
+
+   **Optional DXT1 smoothing.** F10 → Graphics → Reduce banding, on by default for
+   NOLF. Other games keep the old path unless they opt in. On upload, decode each
+   supplied DXT1 level to RGBA and average RGB minus rounded 8-bit luma over 5×5
+   texels. Wrap only repeating axes. Reject differences above 24 in any chroma
+   component (an empirical cutoff), transparent texels and colours with any channel
+   outside 24–231. The latter avoids bias near saturation. Keep each texel's luma and
+   alpha. Cache uploads by address mode and setting so switching works during play.
+   DXT1 with smoothing off and all DXT3/5 still use native S3TC when available.
+
+   In `target/smooth/`, `bench.rs` and `bench.py` measure RMS R−G about each 8×8
+   tile's mean. MT0414 fell from 10.96 to 3.68, MT0222 from 3.64 to 1.37, WD0166
+   from 11.16 to 9.19 and OBJ0003 from 11.86 to 11.55. `survey.rs` and `survey.py`
+   checked 1,862 DXT1 base levels under TEX with dimensions 64–256 (40.71 MP).
+   Luma and alpha matched throughout. Worst mean change in any channel was 0.30/255,
+   down from 2.56 on WD0067 without the saturation guard. CPU cost on the 5800X3D
+   was 47.8–50.2 ms/MP for smoothing plus 1.3–1.5 ms/MP for decoding, excluding GL
+   transfer (`idle-survey.txt`, `final-survey.txt`). About 0.17 s CPU in total for
+   the 3.46 MP in 126 DXT1 uploads through the hall (`colors.log`, estimate).
+   All ten DXT tests passed. Only the DirectMusic test in item 2 failed in the workspace.
+
+   Screenshots and commands are in `target/smooth/` (`runs.txt`, `pair-*.png`, off
+   left, on right). Toggled via F10 in the same run (`pair-menu.png`). Screen R−G
+   RMS about 24×24 means fell from 1.65 to 0.44 on the wall (light-098130 → 103629)
+   and 4.24 to 0.93 during the shot (098549 → 104048), area 384×264 at (40,60).
+   The diagonal stripes are clearest in `pair-door.png` and `pair-edge.png`. On the
+   bright panel, 192×144 at (65,40), noise fell from 5.65 to 1.46 and under muzzle
+   light from 8.24 to 2.11. Faint mottling remains. The pink light and metal trim
+   are intact. Compared the two posters, flowers, UNITY hall, faces and clothing
+   (`off-*` with native S3TC, `colors-*` with the final filter). No obvious loss of
+   edges or small details. Subtle colour grain within the cutoff can be softened.
 
 5. **Seen, not judged** for want of a reference: the column of weapon icons stays at the right
    edge; no muzzle flash seen on the revolver; E at a door gives a sound and no visible change.
@@ -237,6 +281,14 @@ Also learned:
 
 ### For recomp_kit (general, made here)
 
+- `Game::ddraw_rgb565` and `Game::d3d_dxt_textures` default to false. DirectDraw
+  honours explicit masks, including 555/565 blits at equal depth. GDI surface DCs
+  use those masks and device-dependent cursors follow the display format.
+- DXT textures use native S3TC where available, with RGBA decoding per level as a
+  fallback. Preserve supplied mip chains, invalidate uploads on lower-level writes
+  and check actual DXT1 transparent selectors. Compressed locks and copies support
+  full levels. Reject incompatible copies, fills, keys and DCs on compressed targets.
+
 - `dxt.rs` and FourCC surfaces, `mp3.rs`, Miles: resume from a position, user data over init,
   decoded files kept by content with a limit, AIL_set_3D_sample_distances@12.
 
@@ -250,6 +302,7 @@ Also learned:
 - The temp folder: GetTempPathA answers the game's folder, and empty .TMP files of earlier
   runs are removed at the first call.
 - `--background`: the window stays hidden until it is placed on its display.
-- When done: the Direct3D state of the device (one state for the device, not per thread) and
-  DirectMusic.
+- Direct3D in `d3d.rs` shares state across threads for the active device, restores defaults
+  on creation and snapshots each draw independently of the thread's GL context.
+- When done, DirectMusic.
 - Copying these to recomp_kit needs the user's word.

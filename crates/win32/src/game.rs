@@ -211,6 +211,22 @@ pub trait Game: Sync {
         Ok(())
     }
 
+    /// Default 16-bit DirectDraw display and surface format. Explicit masks take precedence.
+    fn ddraw_rgb565(&self) -> bool {
+        false
+    }
+
+    /// Offer DXT1, DXT3 and DXT5 to the game's Direct3D texture format callback.
+    fn d3d_dxt_textures(&self) -> bool {
+        false
+    }
+
+    /// Smooth colour bands when uploading DXT1. Games can expose
+    /// `options::smooth_dxt1` and return `options::SMOOTH_DXT1.get()` here.
+    fn d3d_smooth_dxt1(&self) -> bool {
+        false
+    }
+
     /// Direct3D: how far left of and above a pixel's middle the game puts the corners of what
     /// it draws with pre-transformed vertices, in pixels. Direct3D 7 has a pixel's middle at
     /// whole numbers; a game that draws its 2D from just before one middle to just before
@@ -489,6 +505,11 @@ pub trait GlideExt: Sync {
 }
 
 static GAME: OnceLock<&'static dyn Game> = OnceLock::new();
+
+/// Also used by device-dependent bitmaps. Keep 555 before a game is installed (tests).
+pub(crate) fn rgb565() -> bool {
+    GAME.get().is_some_and(|g| g.ddraw_rgb565())
+}
 
 /// The game that runs.
 pub fn game() -> &'static dyn Game {

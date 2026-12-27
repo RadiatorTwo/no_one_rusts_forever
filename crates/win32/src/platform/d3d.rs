@@ -23,7 +23,7 @@
 //!
 //! Methods that are not needed yet say "unsupported".
 
-use super::{Import, alloc, arg, com_new, ddraw, free, guest_call, log, mem, new_cstr};
+use super::{Import, alloc, arg, com_new, ddraw, dxt, free, guest_call, log, mem, new_cstr};
 use glow::HasContext;
 use recomp::rt::Cpu;
 use std::cell::RefCell;
@@ -207,9 +207,9 @@ fn d3d_enum_zbuffer_formats(c: &mut Cpu) -> u32 {
 fn d3d_create_device(c: &mut Cpu) -> u32 {
     let (target, out) = (arg(c, 2), arg(c, 3));
     d3d_log!("CreateDevice on surface {target:#x}");
-    let dev = com_new(DEVICE3, 0);
-    STATE.with_borrow_mut(|st| st.target = target);
-    mem().wr32(out, dev);
+    let dev = Device::new(target, ddraw::info(target).is_some_and(|i| i.has_zbuffer));
+    *device() = dev;
+    mem().wr32(out, com_new(DEVICE3, 0));
     OK
 }
 
@@ -342,10 +342,13 @@ pub fn surface_gone(surface: u32) {
     super::window::with_gl(|gl| {
         RENDER.with_borrow_mut(|r| {
             if let Some(r) = r
-                && let Some(t) = r.textures.remove(&surface)
+                && let Some(variants) = r.textures.remove(&surface)
             {
                 r.flush_batch(gl);
-                unsafe { gl.delete_texture(t.tex) };
+                for (_, t) in variants {
+                    r.params.remove(&t.tex);
+                    unsafe { gl.delete_texture(t.tex) };
+                }
             }
         })
     });
@@ -449,14 +452,13 @@ fn vp_set_viewport(c: &mut Cpu) -> u32 {
     let m = mem();
     let rect = [4, 8, 12, 16].map(|o| m.rd32(p + o));
     d3d_log!("viewport {this:#x}: {rect:?}");
+    let mut dev = device();
     if let Some(v) = lock(&VIEWPORTS).get_mut(&this) {
         v.rect = rect;
     }
-    STATE.with_borrow_mut(|st| {
-        if st.viewport_obj == this {
-            st.viewport = rect;
-        }
-    });
+    if dev.state.viewport_obj == this {
+        dev.state.viewport = rect;
+    }
     OK
 }
 
@@ -546,7 +548,8 @@ fn clear(vp: u32, rects: &[[i32; 4]], flags: u32, color: u32, z: f32) {
     let rect = lock(&VIEWPORTS).get(&vp).map_or([0, 0, 640, 480], |v| v.rect);
     d3d_log!("Clear {vp:#x} {rects:?} flags {flags:#x} colour {color:#010x} z {z}");
     VIEW.set(None);
-    with_render(|r, _, gl| r.clear(gl, rect, rects, flags, color, z));
+    let target = device().state.target;
+    with_render(target, |r, gl| r.clear(gl, rect, rects, flags, color, z));
 }
 
 static VIEWPORT3: &[Import] = &[
@@ -635,28 +638,25 @@ fn dev_get_caps(c: &mut Cpu) -> u32 {
 }
 
 /// EnumTextureFormats(callback, context): callback(DDPIXELFORMAT*, context); 16-bit 555, 565,
-/// 1555, 4444 and 32-bit 8888.
+/// 1555, 4444, 32-bit 8888 and optionally DXT1/3/5.
 fn dev_enum_texture_formats(c: &mut Cpu) -> u32 {
     let (cb, ctx) = (arg(c, 1), arg(c, 2));
     let pf = alloc(32);
-    let m = mem();
-    // (flags, bits, r, g, b, a): DDPF_RGB 0x40, DDPF_ALPHAPIXELS 1
-    let formats: [(u32, u32, u32, u32, u32, u32); 5] = [
-        (0x40, 16, 0x7c00, 0x03e0, 0x001f, 0),
-        (0x40, 16, 0xf800, 0x07e0, 0x001f, 0),
-        (0x41, 16, 0x7c00, 0x03e0, 0x001f, 0x8000),
-        (0x41, 16, 0x0f00, 0x00f0, 0x000f, 0xf000),
-        (0x41, 32, 0xff_0000, 0xff00, 0xff, 0xff00_0000),
+    let formats = [
+        (16, ddraw::RGB555),
+        (16, ddraw::RGB565),
+        (16, [0x41, 0x7c00, 0x03e0, 0x001f, 0x8000]),
+        (16, [0x41, 0x0f00, 0x00f0, 0x000f, 0xf000]),
+        (32, [0x41, 0xff_0000, 0xff00, 0xff, 0xff00_0000]),
     ];
-    for (flags, bits, r, g, b, a) in formats {
-        m.slice(pf, 32).fill(0);
-        m.wr32(pf, 32);
-        m.wr32(pf + 4, flags);
-        m.wr32(pf + 0xc, bits);
-        m.wr32(pf + 0x10, r);
-        m.wr32(pf + 0x14, g);
-        m.wr32(pf + 0x18, b);
-        m.wr32(pf + 0x1c, a);
+    let codes = if crate::game::game().d3d_dxt_textures() {
+        &[dxt::DXT1, dxt::DXT3, dxt::DXT5][..]
+    } else {
+        &[]
+    };
+    let compressed = codes.iter().map(|&code| (0, [ddraw::DDPF_FOURCC, code, 0, 0, 0]));
+    for (bits, fmt) in formats.into_iter().chain(compressed) {
+        ddraw::pixel_format(pf, bits, fmt);
         if guest_call(c, cb, &[pf, ctx]) == 0 {
             break;
         }
@@ -672,37 +672,35 @@ fn dev_get_direct3d(c: &mut Cpu) -> u32 {
 
 fn dev_set_current_viewport(c: &mut Cpu) -> u32 {
     let vp = arg(c, 1);
-    let rect = lock(&VIEWPORTS).get(&vp).map(|v| v.rect);
-    STATE.with_borrow_mut(|st| {
-        st.viewport_obj = vp;
-        if let Some(r) = rect {
-            st.viewport = r;
-        }
-    });
+    let mut dev = device();
+    dev.state.viewport_obj = vp;
+    if let Some(v) = lock(&VIEWPORTS).get(&vp) {
+        dev.state.viewport = v.rect;
+    }
     OK
 }
 
 fn dev_get_current_viewport(c: &mut Cpu) -> u32 {
-    let vp = STATE.with_borrow(|st| st.viewport_obj);
+    let vp = device().state.viewport_obj;
     mem().wr32(arg(c, 1), vp);
     OK
 }
 
 fn dev_next_viewport(c: &mut Cpu) -> u32 {
-    let vp = STATE.with_borrow(|st| st.viewport_obj);
+    let vp = device().state.viewport_obj;
     mem().wr32(arg(c, 2), vp);
     OK
 }
 
 fn dev_get_render_target(c: &mut Cpu) -> u32 {
-    let t = STATE.with_borrow(|st| st.target);
+    let t = device().state.target;
     mem().wr32(arg(c, 1), t);
     OK
 }
 
 fn dev_set_render_target(c: &mut Cpu) -> u32 {
     flush_all();
-    STATE.with_borrow_mut(|st| st.target = arg(c, 1));
+    device().state.target = arg(c, 1);
     OK
 }
 
@@ -721,13 +719,13 @@ fn dev_end_scene(_: &mut Cpu) -> u32 {
 
 fn dev_set_render_state(c: &mut Cpu) -> u32 {
     let (k, v) = (arg(c, 1), arg(c, 2));
-    STATE.with_borrow_mut(|st| st.set(k as usize, v));
+    device().state.set(k as usize, v);
     OK
 }
 
 fn dev_get_render_state(c: &mut Cpu) -> u32 {
     let k = arg(c, 1) as usize;
-    let v = STATE.with_borrow(|st| st.rs.get(k).copied().unwrap_or(0));
+    let v = device().state.rs.get(k).copied().unwrap_or(0);
     mem().wr32(arg(c, 2), v);
     OK
 }
@@ -739,37 +737,36 @@ fn dev_get_light_state(c: &mut Cpu) -> u32 {
 
 fn dev_set_texture_stage_state(c: &mut Cpu) -> u32 {
     let (stage, k, v) = (arg(c, 1) as usize, arg(c, 2) as usize, arg(c, 3));
-    STATE.with_borrow_mut(|st| {
-        let Some(t) = st.tss.get_mut(stage) else {
-            return;
-        };
-        if t.get(k).is_some_and(|&s| s != v) {
-            d3d_log!("stage {stage} state {k} = {v:#x}");
+    let mut dev = device();
+    let Some(t) = dev.state.tss.get_mut(stage) else {
+        return OK;
+    };
+    if t.get(k).is_some_and(|&s| s != v) {
+        d3d_log!("stage {stage} state {k} = {v:#x}");
+    }
+    // ADDRESS sets both directions
+    let keys = if k == TSS_ADDRESS {
+        &[TSS_ADDRESS, TSS_ADDRESSU, TSS_ADDRESSV][..]
+    } else {
+        &[k][..]
+    };
+    for &k in keys {
+        if let Some(s) = t.get_mut(k) {
+            *s = v;
         }
-        // ADDRESS sets both directions
-        let keys = if k == TSS_ADDRESS {
-            &[TSS_ADDRESS, TSS_ADDRESSU, TSS_ADDRESSV][..]
-        } else {
-            &[k][..]
-        };
-        for &k in keys {
-            if let Some(s) = t.get_mut(k) {
-                *s = v;
-            }
-        }
-    });
+    }
     OK
 }
 
 fn dev_get_texture_stage_state(c: &mut Cpu) -> u32 {
     let (stage, k) = (arg(c, 1) as usize, arg(c, 2) as usize);
-    let v = STATE.with_borrow(|st| {
-        st.tss
-            .get(stage)
-            .and_then(|t| t.get(k))
-            .copied()
-            .unwrap_or(0)
-    });
+    let v = device()
+        .state
+        .tss
+        .get(stage)
+        .and_then(|t| t.get(k))
+        .copied()
+        .unwrap_or(0);
     mem().wr32(arg(c, 3), v);
     OK
 }
@@ -778,17 +775,15 @@ fn dev_get_texture_stage_state(c: &mut Cpu) -> u32 {
 fn dev_set_texture(c: &mut Cpu) -> u32 {
     let (stage, t) = (arg(c, 1) as usize, arg(c, 2));
     let s = surface_of(t);
-    STATE.with_borrow_mut(|st| {
-        if let Some(x) = st.tex.get_mut(stage) {
-            *x = s;
-        }
-    });
+    if let Some(x) = device().state.tex.get_mut(stage) {
+        *x = s;
+    }
     OK
 }
 
 fn dev_get_texture(c: &mut Cpu) -> u32 {
     let stage = arg(c, 1) as usize;
-    let s = STATE.with_borrow(|st| st.tex.get(stage).copied().unwrap_or(0));
+    let s = device().state.tex.get(stage).copied().unwrap_or(0);
     let t = if s != 0 { texture_of(s) } else { 0 };
     mem().wr32(arg(c, 2), t);
     OK
@@ -1044,11 +1039,25 @@ impl Fixed {
         }
     }
 
+    fn transform(&self) -> Transform {
+        Transform {
+            matrix: mat_mul(&mat_mul(&self.world, &self.view), &self.proj),
+            z: self.z,
+        }
+    }
+}
+
+struct Transform {
+    matrix: [f32; 16],
+    z: (f32, f32),
+}
+
+impl Transform {
     /// Untransformed positions (x, y, z in `pos`) to the screen: x, y in the viewport's
     /// pixels, z in its depth range, and 1 / w. A vertex behind the eye keeps its negative w:
     /// the vertex shader multiplies by w again, so OpenGL clips the same triangle.
     fn place(&self, viewport: [u32; 4], vs: &mut [Vertex]) {
-        let m = mat_mul(&mat_mul(&self.world, &self.view), &self.proj);
+        let m = &self.matrix;
         let [vx, vy, vw, vh] = viewport.map(|v| v as f32);
         let (z0, z1) = self.z;
         for v in vs {
@@ -1066,16 +1075,18 @@ impl Fixed {
     }
 }
 
-thread_local! {
-    static FIXED: RefCell<Fixed> = RefCell::new(Fixed {
-        world: IDENTITY,
-        view: IDENTITY,
-        proj: IDENTITY,
-        texture: [IDENTITY; 8],
-        z: (0.0, 1.0),
-        material: [0.0; 17],
-        lights: HashMap::new(),
-    });
+impl Default for Fixed {
+    fn default() -> Self {
+        Self {
+            world: IDENTITY,
+            view: IDENTITY,
+            proj: IDENTITY,
+            texture: [IDENTITY; 8],
+            z: (0.0, 1.0),
+            material: [0.0; 17],
+            lights: HashMap::new(),
+        }
+    }
 }
 
 /// D3DDEVICEDESC7 (236 bytes) of our one device: the hardware rasterizer, transforming on
@@ -1136,16 +1147,19 @@ fn d3d7_enum_devices(c: &mut Cpu) -> u32 {
 fn d3d7_create_device(c: &mut Cpu) -> u32 {
     let (target, out) = (arg(c, 2), arg(c, 3));
     d3d_log!("CreateDevice (Direct3D 7) on surface {target:#x}");
-    let size = ddraw::info(target).map(|i| [0, 0, i.w, i.h]);
-    STATE.with_borrow_mut(|st| {
-        st.target = target;
-        // Direct3D 7 lights untransformed vertices unless told not to, and its viewport is
-        // the whole target
-        st.rs[RS_LIGHTING] = 1;
-        if let Some(v) = size {
-            st.viewport = v;
-        }
-    });
+    let info = ddraw::info(target);
+    let mut dev = Device::new(target, info.as_ref().is_some_and(|i| i.has_zbuffer));
+    // Direct3D 7 transform and lighting defaults.
+    dev.state.rs[136] = 1; // CLIPPING
+    dev.state.rs[RS_LIGHTING] = 1;
+    dev.state.rs[141] = 1; // COLORVERTEX
+    dev.state.rs[142] = 1; // LOCALVIEWER
+    dev.state.rs[145] = 1; // DIFFUSEMATERIALSOURCE = COLOR1
+    dev.state.rs[146] = 2; // SPECULARMATERIALSOURCE = COLOR2
+    if let Some(i) = info {
+        dev.state.viewport = [0, 0, i.w, i.h];
+    }
+    *device() = dev;
     mem().wr32(out, com_new(DEVICE7, 0));
     OK
 }
@@ -1175,7 +1189,10 @@ fn dev7_get_direct3d(c: &mut Cpu) -> u32 {
 fn dev7_clear(c: &mut Cpu) -> u32 {
     let (n, p, flags, color) = (arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4));
     let z = f32::from_bits(arg(c, 5));
-    let viewport = STATE.with_borrow(|st| st.viewport);
+    let (target, viewport) = {
+        let dev = device();
+        (dev.state.target, dev.state.viewport)
+    };
     let mut rects = if p != 0 { rects(n, p) } else { Vec::new() };
     if rects.is_empty() {
         let [x, y, w, h] = viewport.map(|v| v as i32);
@@ -1183,7 +1200,7 @@ fn dev7_clear(c: &mut Cpu) -> u32 {
     }
     d3d_log!("Clear {rects:?} flags {flags:#x} colour {color:#010x} z {z}");
     VIEW.set(None);
-    with_render(|r, _, gl| r.clear(gl, viewport, &rects, flags, color, z));
+    with_render(target, |r, gl| r.clear(gl, viewport, &rects, flags, color, z));
     OK
 }
 
@@ -1191,16 +1208,16 @@ fn dev7_clear(c: &mut Cpu) -> u32 {
 fn dev7_set_transform(c: &mut Cpu) -> u32 {
     let (kind, p) = (arg(c, 1), arg(c, 2));
     let m = read_matrix(p);
-    FIXED.with_borrow_mut(|f| match f.matrix(kind) {
+    match device().fixed.matrix(kind) {
         Some(to) => *to = m,
         None => d3d_log!("SetTransform({kind}): not used"),
-    });
+    }
     OK
 }
 
 fn dev7_get_transform(c: &mut Cpu) -> u32 {
     let (kind, p) = (arg(c, 1), arg(c, 2));
-    let m = FIXED.with_borrow_mut(|f| f.matrix(kind).map_or(IDENTITY, |m| *m));
+    let m = device().fixed.matrix(kind).map_or(IDENTITY, |m| *m);
     for (k, v) in m.into_iter().enumerate() {
         mem().wr32(p + 4 * k as u32, v.to_bits());
     }
@@ -1211,11 +1228,9 @@ fn dev7_get_transform(c: &mut Cpu) -> u32 {
 fn dev7_multiply_transform(c: &mut Cpu) -> u32 {
     let (kind, p) = (arg(c, 1), arg(c, 2));
     let m = read_matrix(p);
-    FIXED.with_borrow_mut(|f| {
-        if let Some(to) = f.matrix(kind) {
-            *to = mat_mul(&m, to);
-        }
-    });
+    if let Some(to) = device().fixed.matrix(kind) {
+        *to = mat_mul(&m, to);
+    }
     OK
 }
 
@@ -1225,15 +1240,18 @@ fn dev7_set_viewport(c: &mut Cpu) -> u32 {
     let rect = [0, 4, 8, 12].map(|o| m.rd32(p + o));
     let z = (f32::from_bits(m.rd32(p + 16)), f32::from_bits(m.rd32(p + 20)));
     d3d_log!("SetViewport {rect:?} depth {z:?}");
-    STATE.with_borrow_mut(|st| st.viewport = rect);
-    FIXED.with_borrow_mut(|f| f.z = z);
+    let mut dev = device();
+    dev.state.viewport = rect;
+    dev.fixed.z = z;
     OK
 }
 
 fn dev7_get_viewport(c: &mut Cpu) -> u32 {
     let (p, m) = (arg(c, 1), mem());
-    let rect = STATE.with_borrow(|st| st.viewport);
-    let z = FIXED.with_borrow(|f| f.z);
+    let (rect, z) = {
+        let dev = device();
+        (dev.state.viewport, dev.fixed.z)
+    };
     for (k, v) in rect.into_iter().enumerate() {
         m.wr32(p + 4 * k as u32, v);
     }
@@ -1246,13 +1264,13 @@ fn dev7_get_viewport(c: &mut Cpu) -> u32 {
 fn dev7_set_material(c: &mut Cpu) -> u32 {
     let p = arg(c, 1);
     let mat = std::array::from_fn(|k| f32::from_bits(mem().rd32(p + 4 * k as u32)));
-    FIXED.with_borrow_mut(|f| f.material = mat);
+    device().fixed.material = mat;
     OK
 }
 
 fn dev7_get_material(c: &mut Cpu) -> u32 {
     let p = arg(c, 1);
-    let mat = FIXED.with_borrow(|f| f.material);
+    let mat = device().fixed.material;
     for (k, v) in mat.into_iter().enumerate() {
         mem().wr32(p + 4 * k as u32, v.to_bits());
     }
@@ -1263,16 +1281,13 @@ fn dev7_get_material(c: &mut Cpu) -> u32 {
 fn dev7_set_light(c: &mut Cpu) -> u32 {
     let (k, p) = (arg(c, 1), arg(c, 2));
     let light = std::array::from_fn(|w| mem().rd32(p + 4 * w as u32));
-    FIXED.with_borrow_mut(|f| {
-        let on = f.lights.get(&k).is_some_and(|l| l.1);
-        f.lights.insert(k, (light, on));
-    });
+    device().fixed.lights.entry(k).or_insert(([0; 26], false)).0 = light;
     OK
 }
 
 fn dev7_get_light(c: &mut Cpu) -> u32 {
     let (k, p) = (arg(c, 1), arg(c, 2));
-    let Some(light) = FIXED.with_borrow(|f| f.lights.get(&k).map(|l| l.0)) else {
+    let Some(light) = device().fixed.lights.get(&k).map(|l| l.0) else {
         return DDERR_INVALIDPARAMS;
     };
     for (w, v) in light.into_iter().enumerate() {
@@ -1284,12 +1299,13 @@ fn dev7_get_light(c: &mut Cpu) -> u32 {
 /// LightEnable(index, on)
 fn dev7_light_enable(c: &mut Cpu) -> u32 {
     let (k, on) = (arg(c, 1), arg(c, 2) != 0);
-    FIXED.with_borrow_mut(|f| f.lights.entry(k).or_insert(([0; 26], false)).1 = on);
+    device().fixed.lights.entry(k).or_insert(([0; 26], false)).1 = on;
     OK
 }
 
 fn dev7_get_light_enable(c: &mut Cpu) -> u32 {
-    let on = FIXED.with_borrow(|f| f.lights.get(&arg(c, 1)).is_some_and(|l| l.1));
+    let k = arg(c, 1);
+    let on = device().fixed.lights.get(&k).is_some_and(|l| l.1);
     mem().wr32(arg(c, 2), on as u32);
     OK
 }
@@ -1297,17 +1313,15 @@ fn dev7_get_light_enable(c: &mut Cpu) -> u32 {
 /// SetTexture(stage, IDirectDrawSurface7)
 fn dev7_set_texture(c: &mut Cpu) -> u32 {
     let (stage, s) = (arg(c, 1) as usize, arg(c, 2));
-    STATE.with_borrow_mut(|st| {
-        if let Some(x) = st.tex.get_mut(stage) {
-            *x = s;
-        }
-    });
+    if let Some(x) = device().state.tex.get_mut(stage) {
+        *x = s;
+    }
     OK
 }
 
 fn dev7_get_texture(c: &mut Cpu) -> u32 {
     let stage = arg(c, 1) as usize;
-    let s = STATE.with_borrow(|st| st.tex.get(stage).copied().unwrap_or(0));
+    let s = device().state.tex.get(stage).copied().unwrap_or(0);
     mem().wr32(arg(c, 2), s);
     OK
 }
@@ -1465,11 +1479,38 @@ const TSS_ADDRESSV: usize = 14;
 const TSS_MAGFILTER: usize = 16;
 const TSS_MINFILTER: usize = 17;
 const TSS_MIPFILTER: usize = 18;
+const TSS_MAXANISOTROPY: usize = 21;
 /// Our own alpha operation for the legacy D3DTBLEND_MODULATE: the texture's alpha if it has
 /// one, else the diffuse colour's.
 const TOP_TEXTURE_ALPHA_OR_DIFFUSE: u32 = 100;
 
+/// The port models one active device. Its state survives a change of drawing thread,
+/// but CreateDevice replaces it all, including the transforms and lights.
+struct Device {
+    state: State,
+    fixed: Fixed,
+}
+
+impl Device {
+    fn new(target: u32, has_zbuffer: bool) -> Self {
+        Self {
+            state: State::new(target, has_zbuffer),
+            fixed: Fixed::default(),
+        }
+    }
+}
+
+// Never nest the device lock with DirectDraw, the window/GL or guest calls. Draws
+// snapshot the target, pipeline inputs and transform together before entering GL
+// (which can itself query DirectDraw). For legacy object lookups take the device
+// lock first, then VIEWPORTS or TEXTURES, never the reverse.
+fn device() -> MutexGuard<'static, Device> {
+    static DEVICE: LazyLock<Mutex<Device>> = LazyLock::new(|| Mutex::new(Device::new(0, false)));
+    lock(&DEVICE)
+}
+
 /// What the device was told: render states, texture stage states, textures, viewport.
+#[derive(Clone, Copy)]
 struct State {
     rs: [u32; 256],
     tss: [[u32; 32]; 8],
@@ -1482,18 +1523,28 @@ struct State {
 }
 
 impl State {
-    fn new() -> State {
+    fn new(target: u32, has_zbuffer: bool) -> State {
         let mut rs = [0; 256];
         for (k, v) in [
             (4, 1),            // texture perspective
+            (RS_ZENABLE, u32::from(has_zbuffer)),
             (8, 3),            // fill solid
             (RS_SHADEMODE, 2), // Gouraud
             (RS_ZWRITEENABLE, 1),
+            (16, 1),           // LASTPIXEL
             (RS_SRCBLEND, 2),  // one
             (RS_DESTBLEND, 1), // zero
             (RS_CULLMODE, 3),  // counter-clockwise
             (RS_ZFUNC, 4),     // less or equal
             (RS_ALPHAFUNC, 8), // always
+            (RS_FOGTABLEEND, 1.0f32.to_bits()),
+            (RS_FOGTABLEDENSITY, 1.0f32.to_bits()),
+            (53, 1),        // STENCILFAIL = KEEP
+            (54, 1),        // STENCILZFAIL = KEEP
+            (55, 1),        // STENCILPASS = KEEP
+            (56, 8),        // STENCILFUNC = ALWAYS
+            (58, u32::MAX), // STENCILMASK
+            (59, u32::MAX), // STENCILWRITEMASK
             (RS_TEXTUREFACTOR, 0xffff_ffff),
         ] {
             rs[k] = v;
@@ -1508,11 +1559,13 @@ impl State {
             t[TSS_ALPHAARG1] = 2;
             t[TSS_ALPHAARG2] = 1;
             t[TSS_TEXCOORDINDEX] = k as u32;
+            t[TSS_ADDRESS] = 1;
             t[TSS_ADDRESSU] = 1;
             t[TSS_ADDRESSV] = 1;
             t[TSS_MAGFILTER] = 1;
             t[TSS_MINFILTER] = 1;
             t[TSS_MIPFILTER] = 1;
+            t[TSS_MAXANISOTROPY] = 1;
         }
         State {
             rs,
@@ -1520,7 +1573,7 @@ impl State {
             tex: [0; 8],
             viewport: [0, 0, 640, 480],
             viewport_obj: 0,
-            target: 0,
+            target,
         }
     }
 
@@ -1585,7 +1638,6 @@ impl State {
 }
 
 thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State::new());
     static RENDER: RefCell<Option<Render>> = const { RefCell::new(None) };
 }
 
@@ -1738,22 +1790,34 @@ fn draw(kind: u32, layout: &Layout, n: u32, seq: &[u32]) {
             return;
         }
     }
-    let (sets, flat, viewport, lit) = STATE.with_borrow(|st| {
-        // the second set is the second stage drawn's: stage 2 after a bump mapping stage
-        let second = if matches!(st.tss[1][TSS_COLOROP], TOP_BUMPENVMAP | TOP_BUMPENVMAPLUMINANCE) { 2 } else { 1 };
-        (
-            [0, second].map(|s| (st.tss[s][TSS_TEXCOORDINDEX] & 0xffff) as usize),
-            st.rs[RS_SHADEMODE] == 1,
-            st.viewport,
-            st.rs[RS_LIGHTING] != 0,
-        )
-    });
+    let (st, transform) = {
+        let dev = device();
+        (dev.state, (!layout.rhw).then(|| dev.fixed.transform()))
+    };
+    // The second set is the second stage drawn's: stage 2 after a bump mapping stage.
+    let second = if matches!(
+        st.tss[1][TSS_COLOROP],
+        TOP_BUMPENVMAP | TOP_BUMPENVMAPLUMINANCE
+    ) {
+        2
+    } else {
+        1
+    };
+    let sets = [0, second].map(|s| (st.tss[s][TSS_TEXCOORDINDEX] & 0xffff) as usize);
     vs.extend(
         order
             .iter()
             .map(|&i| layout.vertex(i.min(n.saturating_sub(1)), sets)),
     );
-    if layout.rhw {
+    if let Some(transform) = transform {
+        if st.rs[RS_LIGHTING] != 0 {
+            static SAID: OnceLock<()> = OnceLock::new();
+            if SAID.set(()).is_ok() {
+                log!("warn: Direct3D: lights are not computed yet (vertices keep their colour)");
+            }
+        }
+        transform.place(st.viewport, &mut vs);
+    } else {
         static SHIFT: OnceLock<f32> = OnceLock::new();
         let shift = *SHIFT.get_or_init(|| crate::game::game().d3d_pixel_shift());
         if shift != 0.0 {
@@ -1762,14 +1826,6 @@ fn draw(kind: u32, layout: &Layout, n: u32, seq: &[u32]) {
                 v.pos[1] -= shift;
             }
         }
-    } else {
-        if lit {
-            static SAID: OnceLock<()> = OnceLock::new();
-            if SAID.set(()).is_ok() {
-                log!("warn: Direct3D: lights are not computed yet (vertices keep their colour)");
-            }
-        }
-        FIXED.with_borrow(|f| f.place(viewport, &mut vs));
     }
     let (mode, per) = match kind {
         1 => (glow::POINTS, 1),
@@ -1777,18 +1833,16 @@ fn draw(kind: u32, layout: &Layout, n: u32, seq: &[u32]) {
         _ => (glow::TRIANGLES, 3),
     };
     if trace() {
-        let st = STATE.with_borrow(|st| {
-            (
-                st.tex[0],
-                st.tex[1],
-                st.tss[0][TSS_COLOROP],
-                st.tss[0][TSS_ALPHAOP],
-                st.tss[1][TSS_COLOROP],
-                st.rs[RS_ALPHABLENDENABLE],
-                st.rs[RS_SRCBLEND],
-                st.rs[RS_DESTBLEND],
-            )
-        });
+        let st = (
+            st.tex[0],
+            st.tex[1],
+            st.tss[0][TSS_COLOROP],
+            st.tss[0][TSS_ALPHAOP],
+            st.tss[1][TSS_COLOROP],
+            st.rs[RS_ALPHABLENDENABLE],
+            st.rs[RS_SRCBLEND],
+            st.rs[RS_DESTBLEND],
+        );
         log!(
             "draw {kind}: {} vertices, textures/ops/blend {st:x?}",
             vs.len()
@@ -1803,14 +1857,14 @@ fn draw(kind: u32, layout: &Layout, n: u32, seq: &[u32]) {
             );
         }
     }
-    draw_vertices(mode, per, flat, &mut vs);
+    draw_vertices(&st, mode, per, &mut vs);
     DRAW_BUFS.set((order, vs));
 }
 
 /// Hand vertices to the batch: flat shading (each primitive of `per` vertices takes its first
 /// vertex's colours), full-screen widening, then the draw.
-fn draw_vertices(mode: u32, per: usize, flat: bool, vs: &mut [Vertex]) {
-    if flat {
+fn draw_vertices(st: &State, mode: u32, per: usize, vs: &mut [Vertex]) {
+    if st.rs[RS_SHADEMODE] == 1 {
         for p in vs.chunks_mut(per) {
             let (d, s) = (p[0].diffuse, p[0].specular);
             for v in p {
@@ -1822,7 +1876,7 @@ fn draw_vertices(mode: u32, per: usize, flat: bool, vs: &mut [Vertex]) {
     if vs.is_empty() {
         return;
     }
-    with_render(|r, st, gl| {
+    with_render(st.target, |r, gl| {
         r.full_screen(vs);
         r.draw(gl, st, mode, vs)
     });
@@ -2086,6 +2140,14 @@ struct Tex {
     alpha: bool,
 }
 
+/// One surface may be sampled with different address modes, even in one draw.
+/// Only smoothed DXT1 needs different pixels for different repeat axes.
+#[derive(Clone, Copy, PartialEq)]
+enum Upload {
+    Other,
+    Dxt1(Option<[bool; 2]>),
+}
+
 /// The GL side of the device: the render target's framebuffer, and the textures.
 struct Render {
     target: u32,
@@ -2121,7 +2183,7 @@ struct Render {
     loc: Vec<Option<glow::UniformLocation>>,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
-    textures: HashMap<u32, Tex>,
+    textures: HashMap<u32, Vec<(Upload, Tex)>>,
     /// sources of DirectDraw blits drawn by GL (`blit`), by surface and colour key
     blits: HashMap<(u32, Option<(u32, u32)>), Tex>,
     /// the state GL is set up for (`apply`): set again only when it changes
@@ -2143,8 +2205,7 @@ thread_local! {
 
 /// Run `f` with the GL side, its framebuffer bound and loaded with the render target's pixels.
 /// Nothing without a window or a render target.
-fn with_render<R>(f: impl FnOnce(&mut Render, &State, &glow::Context) -> R) -> Option<R> {
-    let target = STATE.with_borrow(|st| st.target);
+fn with_render<R>(target: u32, f: impl FnOnce(&mut Render, &glow::Context) -> R) -> Option<R> {
     let info = ddraw::info(target)?;
     if !super::window::gl_here() {
         return None;
@@ -2158,7 +2219,7 @@ fn with_render<R>(f: impl FnOnce(&mut Render, &State, &glow::Context) -> R) -> O
         RENDER.with_borrow_mut(|r| {
             let r = r.get_or_insert_with(|| Render::new(gl));
             r.bind(gl, target, &info, win, wide);
-            STATE.with_borrow(|st| f(r, st, gl))
+            f(r, gl)
         })
     })
 }
@@ -2283,6 +2344,78 @@ fn channel(v: u32, mask: u32) -> u32 {
     }
     let max = mask >> mask.trailing_zeros();
     ((v & mask) >> mask.trailing_zeros()) * 255 / max
+}
+
+/// Pass each authored level in order, including partial chains. The caller sets
+/// GL_TEXTURE_MAX_LEVEL to the last level so GL never samples missing images.
+pub(super) fn dxt_levels(
+    info: &ddraw::Info,
+    code: u32,
+    mut upload: impl FnMut(i32, u32, u32, &[u8]),
+) -> (i32, bool) {
+    let (mut level, mut alpha) = (0, false);
+    let mut current = info;
+    let mut child;
+    loop {
+        let (w, h) = (current.w, current.h);
+        let blocks = mem().slice(current.pixels, dxt::size(w, h, code) as usize);
+        alpha |= dxt::has_alpha(blocks, w, h, code);
+        upload(level, w, h, blocks);
+        if current.mip == 0 || (w, h) == (1, 1) {
+            break;
+        }
+        let Some(next) = ddraw::info(current.mip) else { break };
+        child = next;
+        current = &child;
+        level += 1;
+    }
+    (level, alpha)
+}
+
+fn upload_dxt(
+    gl: &glow::Context,
+    tex: glow::Texture,
+    info: &ddraw::Info,
+    code: u32,
+    smooth: Option<[bool; 2]>,
+) -> bool {
+    let native = smooth.is_none()
+        && gl.supported_extensions().contains("GL_EXT_texture_compression_s3tc");
+    let format = match code {
+        dxt::DXT1 => glow::COMPRESSED_RGBA_S3TC_DXT1_EXT,
+        dxt::DXT2 | dxt::DXT3 => glow::COMPRESSED_RGBA_S3TC_DXT3_EXT,
+        _ => glow::COMPRESSED_RGBA_S3TC_DXT5_EXT,
+    };
+    // SAFETY: the renderer owns the current context and texture. Each slice
+    // covers exactly one level, either whole compressed blocks or w*h RGBA words.
+    unsafe { gl.bind_texture(glow::TEXTURE_2D, Some(tex)) };
+    let (last, alpha) = dxt_levels(info, code, |level, w, h, blocks| unsafe {
+        if native {
+            gl.compressed_tex_image_2d(
+                glow::TEXTURE_2D, level, format as i32, w as i32, h as i32,
+                0, blocks.len() as i32, blocks,
+            );
+        } else {
+            let mut px = dxt::decode(blocks, w, h, code);
+            if let Some(repeat) = smooth {
+                dxt::smooth_chroma(&mut px, w as usize, h as usize, repeat);
+            }
+            let bytes = std::slice::from_raw_parts(px.as_ptr().cast(), px.len() * 4);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D, level, glow::RGBA8 as i32, w as i32, h as i32,
+                0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(bytes)),
+            );
+        }
+    });
+    unsafe { gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, last) };
+    if recomp::config::env_on("DXT_LOG") {
+        let name = code.to_le_bytes().map(char::from).iter().collect::<String>();
+        log!(
+            "upload {name} {}x{} levels={} native={native} alpha={alpha} smooth={smooth:?}",
+            info.w, info.h, last + 1
+        );
+    }
+    alpha
 }
 
 /// A surface's pixels as RGBA bytes (in little-endian words), top or bottom row first; texels
@@ -2866,42 +2999,67 @@ impl Render {
     }
 
     /// The GL texture of a texture surface, loaded again when its pixels changed.
-    fn texture(&mut self, gl: &glow::Context, surface: u32) -> Option<(glow::Texture, bool, bool)> {
+    fn texture(
+        &mut self,
+        gl: &glow::Context,
+        surface: u32,
+        repeat: [bool; 2],
+    ) -> Option<(glow::Texture, bool, bool)> {
         // the common case, the pixels as uploaded: no copy of the surface's description
         let stamp = ddraw::stamp(surface)?;
-        if let Some(t) = self.textures.get(&surface)
-            && t.stamp == stamp
-        {
-            return Some((t.tex, t.keyed, t.alpha));
+        let smoothing = || crate::game::game().d3d_smooth_dxt1().then_some(repeat);
+        if let Some(variants) = self.textures.get(&surface) {
+            for (kind, t) in variants {
+                if t.stamp == stamp && (*kind == Upload::Other || *kind == Upload::Dxt1(smoothing())) {
+                    return Some((t.tex, t.keyed, t.alpha));
+                }
+            }
         }
         let info = ddraw::info(surface)?;
-        if self
-            .textures
-            .get(&surface)
-            .is_none_or(|t| t.stamp != info.stamp)
-        {
-            // waiting draws may use the texture's old pixels
-            self.flush_batch(gl);
-        }
-        let t = self.textures.entry(surface).or_insert_with(|| Tex {
-            tex: super::gl::texture(gl, false),
-            stamp: 0,
-            keyed: false,
-            alpha: false,
-        });
+        let code = ddraw::fourcc(&info.fmt);
+        let (kind, smooth) = if code == Some(dxt::DXT1) {
+            let axes = smoothing();
+            (Upload::Dxt1(axes), axes)
+        } else {
+            (Upload::Other, None)
+        };
+        // waiting draws may use the texture's old pixels
+        self.flush_batch(gl);
+        let variants = self.textures.entry(surface).or_default();
+        let t = match variants.iter().position(|(k, _)| *k == kind) {
+            Some(i) => &mut variants[i].1,
+            None => {
+                let new = Tex {
+                    tex: super::gl::texture(gl, false),
+                    stamp: 0,
+                    keyed: false,
+                    alpha: false,
+                };
+                variants.push((kind, new));
+                &mut variants.last_mut().unwrap().1
+            }
+        };
         if t.stamp != info.stamp {
             // v = 0 is the top row, GL's t = 0 the first row
-            let px = if info.fmt[0] & DDPF_BUMPDUDV != 0 {
-                d3d_log!("bump map {surface:#x}: {}x{}, format {:x?}", info.w, info.h, info.fmt);
-                dudv(&info)
+            t.alpha = if let Some(code) = code {
+                upload_dxt(gl, t.tex, &info, code, smooth)
             } else {
-                rgba(&info, false, info.ckey)
+                let px = if info.fmt[0] & DDPF_BUMPDUDV != 0 {
+                    d3d_log!("bump map {surface:#x}: {}x{}, format {:x?}", info.w, info.h, info.fmt);
+                    dudv(&info)
+                } else {
+                    rgba(&info, false, info.ckey)
+                };
+                super::gl::upload(gl, t.tex, &px, info.w, info.h);
+                // A surface handle may have been reused after a partial compressed chain.
+                unsafe {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 1000);
+                    gl.generate_mipmap(glow::TEXTURE_2D);
+                }
+                info.fmt[0] & 1 != 0
             };
-            super::gl::upload(gl, t.tex, &px, info.w, info.h);
-            unsafe { gl.generate_mipmap(glow::TEXTURE_2D) };
             t.stamp = info.stamp;
             t.keyed = info.ckey.is_some();
-            t.alpha = info.fmt[0] & 1 != 0 || ddraw::fourcc(&info.fmt).is_some();
             // its parameters as GL has them now (`super::gl::texture`)
             self.params.remove(&t.tex);
             self.applied = None;
@@ -3033,7 +3191,6 @@ impl Render {
         if s == 0 {
             return None;
         }
-        let (tex, keyed, alpha) = self.texture(gl, s)?;
         let ts = &st.tss[stage];
         let mag = if ts[TSS_MAGFILTER] >= 2 {
             glow::LINEAR
@@ -3054,14 +3211,16 @@ impl Render {
             3 | 4 => glow::CLAMP_TO_EDGE,
             _ => glow::REPEAT,
         } as i32;
+        let uv = [wrap(ts[TSS_ADDRESSU]), wrap(ts[TSS_ADDRESSV])];
+        let (tex, keyed, alpha) = self.texture(gl, s, uv.map(|v| v == glow::REPEAT as i32))?;
         Some((
             Sampler {
                 tex,
                 params: [
                     mag as i32,
                     min as i32,
-                    wrap(ts[TSS_ADDRESSU]),
-                    wrap(ts[TSS_ADDRESSV]),
+                    uv[0],
+                    uv[1],
                     aniso,
                 ],
             },
@@ -3220,7 +3379,8 @@ impl Render {
 
     /// Set GL up to draw into the target with `pipe`'s state.
     fn apply(&mut self, gl: &glow::Context, pipe: &Pipe) {
-        // the program keeps the `FS` values it was last given
+        // Each Render owns its program. Compare this draw's snapshot with the last
+        // uniforms sent here, even when another thread changed the device state.
         let have = self.applied.replace(*pipe).map(|o| o.fs);
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
@@ -3341,33 +3501,162 @@ mod tests {
         assert_eq!(two.tex[1], Some((32, 40)));
     }
 
+    // Keep tests using the one active device independent under parallel cargo test.
+    static DEVICE_TEST: Mutex<()> = Mutex::new(());
+
+    fn caller() -> impl FnMut(fn(&mut Cpu) -> u32, &[u32]) -> u32 {
+        super::super::reserve_memory();
+        let m = mem();
+        let mut c = Cpu::new(m);
+        c.r[recomp::rt::ESP] = alloc(0x40);
+        move |f, args| {
+            for (k, &a) in args.iter().enumerate() {
+                m.wr32(c.r[recomp::rt::ESP] + 4 + 4 * k as u32, a);
+            }
+            f(&mut c)
+        }
+    }
+
+    fn check_depth_default((_, nargs, create): Import) {
+        let _guard = lock(&DEVICE_TEST);
+        let mut call = caller();
+        let m = mem();
+        let (desc, out) = (alloc(124), alloc(4));
+        m.slice(desc, 124).fill(0);
+        m.wr32(desc, 124);
+        m.wr32(desc + 4, 7); // DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH
+        m.wr32(desc + 8, 12);
+        m.wr32(desc + 12, 16);
+        // DDSCAPS_3DDEVICE and DDSCAPS_ZBUFFER
+        let [target, depth] = [0x2000, 0x20000].map(|caps| {
+            m.wr32(desc + 0x68, caps);
+            assert_eq!(call(ddraw::DDRAW7[6].2, &[0, desc, out, 0]), OK);
+            m.rd32(out)
+        });
+        let release = ddraw::SURFACE[2].2;
+        let attach = ddraw::SURFACE[3].2;
+        let detach = ddraw::SURFACE[8].2;
+        let get_attached = ddraw::SURFACE[12].2;
+        let args = [0, 0, target, out, 0];
+        let args = &args[..nargs as usize];
+        assert_eq!(call(attach, &[target, depth]), OK);
+        assert_eq!(call(release, &[depth]), 1); // only the attachment holds it now
+        assert_eq!(call(create, args), OK);
+        let dev = m.rd32(out);
+        assert_eq!(call(dev_get_render_state, &[dev, RS_ZENABLE as u32, out]), OK);
+        assert_eq!(m.rd32(out), 1);
+        assert_eq!(call(get_attached, &[target, desc + 0x68, out]), OK);
+        assert_eq!(m.rd32(out), depth);
+        // Detaching affects the next device, not the current render state.
+        assert_eq!(call(detach, &[target, 0, depth]), OK);
+        assert_eq!(call(dev_get_render_state, &[dev, RS_ZENABLE as u32, out]), OK);
+        assert_eq!(m.rd32(out), 1);
+        assert_eq!(call(create, args), OK);
+        let dev = m.rd32(out);
+        assert_eq!(call(dev_get_render_state, &[dev, RS_ZENABLE as u32, out]), OK);
+        assert_eq!(m.rd32(out), 0);
+        // Reattach the reference from GetAttachedSurface, then destroy the target.
+        assert_eq!(call(attach, &[target, depth]), OK);
+        assert_eq!(call(release, &[depth]), 1);
+        assert_eq!(call(release, &[target]), 0);
+        assert!(ddraw::info(depth).is_none());
+        free(desc);
+        free(out);
+    }
+
+    #[test]
+    fn d3d6_depth_default() {
+        check_depth_default(D3D3[8]);
+    }
+
+    #[test]
+    fn d3d7_depth_default() {
+        check_depth_default(D3D7[4]);
+    }
+
+    #[test]
+    fn device_state_shared_until_recreated() {
+        let _guard = lock(&DEVICE_TEST);
+        let mut call = caller();
+        let m = mem();
+        let out = alloc(64);
+        assert_eq!(call(d3d7_create_device, &[0, 0, 123, out]), OK);
+        let dev = m.rd32(out);
+        let rect = [12, 34, 400, 300, 0.25f32.to_bits(), 0.75f32.to_bits()];
+        let mut world = IDENTITY;
+        world[12] = 42.0;
+        std::thread::spawn(move || {
+            let mut call = caller();
+            let p = alloc(64);
+            call(dev_set_render_state, &[dev, RS_FOGENABLE as u32, 1]);
+            call(dev_set_texture_stage_state, &[dev, 1, TSS_COLOROP as u32, 4]);
+            call(dev7_set_texture, &[dev, 1, 456]);
+            for (i, v) in rect.into_iter().enumerate() {
+                mem().wr32(p + i as u32 * 4, v);
+            }
+            call(dev7_set_viewport, &[dev, p]);
+            for (i, v) in world.into_iter().enumerate() {
+                mem().wr32(p + i as u32 * 4, v.to_bits());
+            }
+            call(dev7_set_transform, &[dev, 1, p]);
+            call(dev7_light_enable, &[dev, 7, 1]);
+        })
+        .join()
+        .unwrap();
+
+        call(dev_get_render_state, &[dev, RS_FOGENABLE as u32, out]);
+        assert_eq!(m.rd32(out), 1);
+        call(dev_get_texture_stage_state, &[dev, 1, TSS_COLOROP as u32, out]);
+        assert_eq!(m.rd32(out), 4);
+        call(dev7_get_texture, &[dev, 1, out]);
+        assert_eq!(m.rd32(out), 456);
+        call(dev7_get_viewport, &[dev, out]);
+        assert_eq!(std::array::from_fn(|i| m.rd32(out + i as u32 * 4)), rect);
+        call(dev7_get_transform, &[dev, 1, out]);
+        assert_eq!(read_matrix(out), world);
+        assert!(device().fixed.lights[&7].1);
+
+        assert_eq!(call(d3d7_create_device, &[0, 0, 789, out]), OK);
+        let fresh = device();
+        assert_eq!(fresh.state.target, 789);
+        assert_eq!(fresh.state.rs[RS_LIGHTING], 1);
+        assert_eq!(fresh.state.rs[RS_FOGENABLE], 0);
+        assert_eq!(fresh.state.rs[RS_FOGTABLEEND], 1.0f32.to_bits());
+        assert_eq!(fresh.state.rs[RS_FOGTABLEDENSITY], 1.0f32.to_bits());
+        assert_eq!(&fresh.state.rs[53..60], &[1, 1, 1, 8, 0, u32::MAX, u32::MAX]);
+        assert_eq!(&fresh.state.rs[145..147], &[1, 2]);
+        assert_eq!(fresh.state.tss[0][TSS_ADDRESS], 1);
+        assert_eq!(fresh.state.tss[1][TSS_MAXANISOTROPY], 1);
+        assert_eq!(fresh.state.tss[1][TSS_COLOROP], 1);
+        assert_eq!(fresh.state.tex[1], 0);
+        assert_eq!(fresh.state.viewport, [0, 0, 640, 480]);
+        assert_eq!(fresh.fixed.z, (0.0, 1.0));
+        assert_eq!(fresh.fixed.world, IDENTITY);
+        assert!(fresh.fixed.lights.is_empty());
+    }
+
     /// A game's calls as it makes them (through guest memory), without a window: DirectX 5's
     /// texture blend set as stage 0's states, ADDRESS setting both directions, a viewport made
     /// current, a material's colour, a vertex buffer's size, a texture object and its surface.
     #[test]
     fn device_state_from_calls() {
-        super::super::reserve_memory();
+        let _guard = lock(&DEVICE_TEST);
+        let mut call = caller();
+        *device() = Device::new(0, false);
         let m = mem();
-        let mut c = Cpu::new(m);
-        c.r[recomp::rt::ESP] = alloc(0x40);
-        let mut call = |f: fn(&mut Cpu) -> u32, args: &[u32]| {
-            for (k, &a) in args.iter().enumerate() {
-                m.wr32(c.r[recomp::rt::ESP] + 4 + 4 * k as u32, a);
-            }
-            f(&mut c)
-        };
         let (out, dev) = (alloc(4), 0);
 
         // D3DRENDERSTATE_TEXTUREMAPBLEND modulate: the texture times the diffuse colour, alpha
         // the texture's if it has one (`TOP_TEXTURE_ALPHA_OR_DIFFUSE`)
         call(dev_set_render_state, &[dev, RS_TEXTUREMAPBLEND as u32, 2]);
         call(dev_set_texture_stage_state, &[dev, 0, TSS_ADDRESS as u32, 3]);
-        STATE.with_borrow(|st| {
+        {
+            let st = device().state;
             let t = &st.tss[0];
             assert_eq!([t[TSS_COLOROP], t[TSS_COLORARG1], t[TSS_COLORARG2]], [4, 2, 0]);
             assert_eq!(t[TSS_ALPHAOP], TOP_TEXTURE_ALPHA_OR_DIFFUSE);
             assert_eq!((t[TSS_ADDRESSU], t[TSS_ADDRESSV]), (3, 3));
-        });
+        }
         call(dev_get_texture_stage_state, &[dev, 0, TSS_ADDRESSV as u32, out]);
         assert_eq!(m.rd32(out), 3);
 
@@ -3380,7 +3669,7 @@ mod tests {
         }
         call(vp_set_viewport, &[vp, desc]);
         call(dev_set_current_viewport, &[dev, vp]);
-        STATE.with_borrow(|st| assert_eq!(st.viewport, [16, 8, 320, 240]));
+        assert_eq!(device().state.viewport, [16, 8, 320, 240]);
         m.slice(desc, 44).fill(0);
         call(vp_get_viewport2, &[vp, desc]);
         assert_eq!(m.rd32(desc + 12), 320);
@@ -3421,7 +3710,7 @@ mod tests {
         assert_eq!(call(tex_query_interface, &[tex, iid, out]), OK);
         assert_eq!(m.rd32(out), surface);
         call(dev_set_texture, &[dev, 1, tex]);
-        STATE.with_borrow(|st| assert_eq!(st.tex[1], surface));
+        assert_eq!(device().state.tex[1], surface);
         surface_gone(surface);
         assert_eq!(surface_of(tex), 0);
     }

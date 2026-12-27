@@ -405,22 +405,36 @@ fn give_wave(pcm: &[i16], rate: u32, channels: u32, out: u32, out_size: u32) {
 /// The sound of a RIFF/WAVE file at `p`; None if it is none we can play.
 fn wave_file(p: u32) -> Option<Sound> {
     let m = mem();
-    if m.slice(p, 4) != b"RIFF" || m.slice(p + 8, 4) != b"WAVE" {
+    if m.slice(p, 4) != b"RIFF" || m.slice(p.checked_add(8)?, 4) != b"WAVE" {
         return None;
     }
-    let size = m.rd32(p + 4).saturating_add(8);
-    let (mut at, end) = (p + 12, p.wrapping_add(size));
+    let size = m.rd32(p.checked_add(4)?).saturating_add(8);
+    // the RIFF chunk's end; past the top of the address space it is the top
+    let end = p.saturating_add(size);
+    let mut at = p.checked_add(12)?;
     let (mut fmt, mut data) = (None, None);
-    while at + 8 <= end {
+    // a chunk header is 8 bytes: it must fit before the end
+    while at.checked_add(8).is_some_and(|b| b <= end) {
         let (id, len) = (m.slice(at, 4).to_vec(), m.rd32(at + 4));
+        let body = at + 8;
         match &id[..] {
-            b"fmt " => fmt = Some((at + 8, len)),
-            b"data" => data = Some((at + 8, len.min(end - at - 8))),
+            b"fmt " => fmt = Some((body, len)),
+            // a length reaching past the end is clamped to it
+            b"data" => data = Some((body, len.min(end - body))),
             _ => {}
         }
-        at = at.checked_add(8 + ((len + 1) & !1))?;
+        // the next chunk, with its pad byte; a chunk reaching past the end ends the search
+        let next = at as u64 + 8 + ((len as u64 + 1) & !1);
+        if next > end as u64 {
+            break;
+        }
+        at = next as u32;
     }
     let ((f, flen), (data, bytes)) = (fmt?, data?);
+    // the fields read below need the 16 bytes of the PCM format, all inside the file
+    if flen < 16 || !f.checked_add(flen).is_some_and(|e| e <= end) {
+        return None;
+    }
     let tag = m.rd16(f);
     let channels = (m.rd16(f + 2) as u32).clamp(1, 2);
     let rate = m.rd32(f + 4).max(1);
@@ -1495,5 +1509,88 @@ mod tests {
         let pcm = ima_decode(&[0, 0, 0, 0, 0x77, 0, 0, 0], 8, 1);
         assert_eq!(pcm.len(), 9);
         assert_eq!(&pcm[..3], &[0, 11, 41]);
+    }
+
+    /// A fmt body of `tag` with `len` bytes, the first 16 holding 8-bit mono PCM fields.
+    fn fmt_body(tag: u16, len: usize) -> Vec<u8> {
+        let mut b = Vec::new();
+        for w in [tag, 1] {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        b.extend_from_slice(&RATE.to_le_bytes());
+        b.extend_from_slice(&RATE.to_le_bytes());
+        for w in [1u16, 8] {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        b.resize(len, 0);
+        b
+    }
+
+    /// A RIFF/WAVE file in guest memory from `(id, declared length, body)` chunks; the RIFF
+    /// size is the bytes that follow it.
+    fn riff(chunks: &[(&[u8; 4], u32, &[u8])]) -> u32 {
+        let mut body = b"WAVE".to_vec();
+        for (id, len, data) in chunks {
+            body.extend_from_slice(*id);
+            body.extend_from_slice(&len.to_le_bytes());
+            body.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                body.push(0);
+            }
+        }
+        let mut h = b"RIFF".to_vec();
+        h.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        h.extend_from_slice(&body);
+        let m = mem();
+        let p = alloc(h.len() as u32);
+        m.slice(p, h.len()).copy_from_slice(&h);
+        p
+    }
+
+    /// Damaged WAVE files: a chunk length past the end ends the search, a `data` chunk is
+    /// clamped to the end and played, a `fmt ` chunk shorter than its fields or past the end
+    /// is no sound.
+    #[test]
+    fn wave_file_damaged_chunks() {
+        super::super::reserve_memory();
+        let pcm = [0x40u8, 0xc0, 0x40, 0xc0];
+        let fmt = fmt_body(1, 16);
+
+        // normal: 4 bytes of 8-bit PCM
+        let p = riff(&[(b"fmt ", 16, &fmt), (b"data", 4, &pcm)]);
+        let (d, bytes, rate, channels, bits) = wave_file(p).expect("normal file");
+        assert_eq!((bytes, rate, channels, bits), (4, RATE, 1, 8));
+        assert_eq!(mem().slice(d, 4), &pcm[..]);
+
+        // data length 0xffffffff: clamped to the bytes in the file, and played
+        let p = riff(&[(b"fmt ", 16, &fmt), (b"data", u32::MAX, &pcm)]);
+        let (_, bytes, ..) = wave_file(p).expect("data length past the end");
+        assert_eq!(bytes, 4);
+
+        // unknown chunk with length 0xffffffff after data: the search ends there, the data played
+        let p = riff(&[(b"fmt ", 16, &fmt), (b"data", 4, &pcm), (b"junk", u32::MAX, &[1, 2, 3])]);
+        let (_, bytes, ..) = wave_file(p).expect("chunk past the end after data");
+        assert_eq!(bytes, 4);
+
+        // fmt of 8 bytes: its fields are not all there
+        let p = riff(&[(b"fmt ", 8, &fmt[..8]), (b"data", 4, &pcm)]);
+        assert!(wave_file(p).is_none(), "8-byte fmt");
+
+        // fmt length past the end: the file ends inside it
+        let p = riff(&[(b"fmt ", 16, &fmt[..12])]);
+        assert!(wave_file(p).is_none(), "fmt past the end");
+        let p = riff(&[(b"fmt ", u32::MAX, &fmt)]);
+        assert!(wave_file(p).is_none(), "fmt length 0xffffffff");
+    }
+
+    /// IMA ADPCM (tag 0x11) with its usual 20-byte fmt: still played.
+    #[test]
+    fn wave_file_ima_fmt_20() {
+        super::super::reserve_memory();
+        // one 4-byte block: header (sample 0, index 0), no codes
+        let mut fmt = fmt_body(0x11, 20);
+        fmt[12..14].copy_from_slice(&4u16.to_le_bytes());
+        let p = riff(&[(b"fmt ", 20, &fmt), (b"data", 4, &[0, 0, 0, 0])]);
+        assert!(wave_file(p).is_some());
     }
 }

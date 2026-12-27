@@ -78,12 +78,13 @@ impl Icon {
                 };
                 let colors = match bpp {
                     8 => Colors::Indexed(all(&|x, y| at(x, y, 1)[0] as u32).iter().map(|&v| v as u8).collect()),
-                    // 555
-                    16 => Colors::Rgb(all(&|x, y| {
-                        let v = u16::from_le_bytes([at(x, y, 2)[0], at(x, y, 2)[1]]) as u32;
-                        let c = |s: u32| (v >> s & 31) * 255 / 31;
-                        c(10) << 16 | c(5) << 8 | c(0)
-                    })),
+                    16 => {
+                        let fmt = super::ddraw::fmt_for(16);
+                        Colors::Rgb(all(&|x, y| {
+                            let p = at(x, y, 2);
+                            super::ddraw::to_rgb(u16::from_le_bytes([p[0], p[1]]), &fmt)
+                        }))
+                    }
                     24 | 32 => Colors::Rgb(all(&|x, y| {
                         let p = at(x, y, bpp as usize / 8);
                         (p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32

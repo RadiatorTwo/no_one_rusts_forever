@@ -1,9 +1,9 @@
 //! DirectDraw (the old interfaces and DirectDraw 4): surfaces in guest memory, blits, flips,
 //! and the primary surface shown in the window.
 //!
-//! The game gets 16-bit 555 pixels (its software renderer's coloured lighting is only known
-//! to come out right in 555). Windowed, the primary surface is the whole desktop and the main
-//! window's part of it is shown; fullscreen it is the display mode. DDSURFACEDESC2 (124
+//! Default 16-bit surfaces use 555 unless the game selects 565. Windowed, the primary
+//! surface covers the whole desktop and the main window shows its part of it. Fullscreen
+//! it is the display mode. DDSURFACEDESC2 (124
 //! bytes) is DDSURFACEDESC (108) with a larger DDSCAPS2 at the end: descriptors are written in
 //! the size the caller gives. One method table serves every surface interface (1 to 4): their
 //! methods differ only in the descriptor's size and in the methods DirectDraw 4 adds at the end.
@@ -24,11 +24,13 @@ use std::time::{Duration, Instant};
 const OK: u32 = 0;
 const E_NOINTERFACE: u32 = 0x8000_4002;
 const DDERR_INVALIDPARAMS: u32 = 0x8007_0057;
+const DDERR_CANNOTATTACHSURFACE: u32 = 0x8876_000a;
+const DDERR_SURFACEALREADYATTACHED: u32 = 0x8876_019a;
 const DDERR_NOTFOUND: u32 = 0x8876_00ff;
 const DDERR_GENERIC: u32 = 0x8000_4005;
 const DDERR_INVALIDPIXELFORMAT: u32 = 0x8876_0091;
 // DDPIXELFORMAT flags
-const DDPF_FOURCC: u32 = 4;
+pub(super) const DDPF_FOURCC: u32 = 4;
 
 // DDSURFACEDESC flags
 const DDSD_CAPS: u32 = 1;
@@ -76,8 +78,12 @@ struct Surface {
     stamp: u32,
     /// the next surface in a flip chain (the back buffer of a primary)
     back: u32,
+    /// Explicit depth attachment. Direct3D keeps the depth pixels in GL.
+    zbuffer: u32,
     /// the next smaller level of a mipmapped texture
     mip: u32,
+    /// A write to a compressed mip also invalidates its ancestors in the GL cache.
+    parent: u32,
     /// source colour key: lowest and highest transparent value
     ckey: Option<(u32, u32)>,
     palette: u32,
@@ -153,10 +159,6 @@ fn trace() -> bool {
     *T.get_or_init(|| recomp::config::env("DD_LOG").is_some())
 }
 
-const RMASK: u32 = 0x7c00;
-const GMASK: u32 = 0x03e0;
-const BMASK: u32 = 0x001f;
-
 fn rect(p: u32) -> Option<[i32; 4]> {
     (p != 0).then(|| {
         let m = mem();
@@ -176,29 +178,50 @@ fn iid(p: u32) -> u32 {
 
 // ---- showing the primary surface ----------------------------------------------------------------
 
-fn to_rgb(p: u16) -> u32 {
-    let (r, g, b) = ((p >> 10) & 31, (p >> 5) & 31, p & 31);
-    let e = |v: u16| ((v << 3) | (v >> 2)) as u32;
-    e(r) << 16 | e(g) << 8 | e(b)
+/// Expand a masked 16-bit colour to 0RGB by replicating the high bits.
+pub(super) fn to_rgb(p: u16, fmt: &[u32; 5]) -> u32 {
+    let expand = |mask: u32| {
+        let mask = mask & 0xffff;
+        let n = mask.count_ones();
+        if n == 0 {
+            return 0;
+        }
+        let v = (p as u32 & mask) >> mask.trailing_zeros();
+        match n {
+            5 => v << 3 | v >> 2,
+            6 => v << 2 | v >> 4,
+            _ => v * 255 / ((1 << n) - 1),
+        }
+    };
+    expand(fmt[1]) << 16 | expand(fmt[2]) << 8 | expand(fmt[3])
 }
 
-/// 0RGB to a 555 pixel.
-fn from_rgb(c: u32) -> u16 {
-    ((c >> 9 & 0x7c00) | (c >> 6 & 0x3e0) | (c >> 3 & 0x1f)) as u16
+/// Keep the high bits of each 0RGB channel, as for the original 555 blits.
+pub(super) fn from_rgb(c: u32, fmt: &[u32; 5]) -> u16 {
+    let field = |v: u32, mask: u32| {
+        let mask = mask & 0xffff;
+        if mask == 0 {
+            return 0;
+        }
+        (((v & 255) << mask.count_ones()) >> 8) << mask.trailing_zeros()
+    };
+    (field(c >> 16, fmt[1]) | field(c >> 8, fmt[2]) | field(c, fmt[3])) as u16
 }
 
-/// A pixel from one surface's depth into another's (palette indices stay as they are; 16 bits
-/// are 555, 24 and 32 bits 0RGB).
-fn convert_px(v: u32, from: u32, to: u32) -> u32 {
-    if from == to || from == 8 || to == 8 {
+fn same_layout(src: &Surface, dst: &Surface) -> bool {
+    src.bpp == dst.bpp && (src.bpp != 16 || src.fmt[1..4] == dst.fmt[1..4])
+}
+
+fn convert_px(v: u32, src: &Surface, dst: &Surface) -> u32 {
+    if same_layout(src, dst) || src.bpp == 8 || dst.bpp == 8 {
         return v;
     }
-    let rgb = if from == 16 {
-        to_rgb(v as u16)
+    let rgb = if src.bpp == 16 {
+        to_rgb(v as u16, &src.fmt)
     } else {
         v & 0xff_ffff
     };
-    if to == 16 { from_rgb(rgb) as u32 } else { rgb }
+    if dst.bpp == 16 { from_rgb(rgb, &dst.fmt) as u32 } else { rgb }
 }
 
 /// When the primary surface changed without being shown yet. Blits only mark it: the game
@@ -257,8 +280,10 @@ fn present(d: &DirectDraw) {
             let a = s.pixels + sy as u32 * s.pitch;
             out[(y * w + x) as usize] = if s.bpp == 8 {
                 pal.as_ref().map_or(0, |p| p[m.rd8(a + sx as u32) as usize])
+            } else if s.bpp == 16 {
+                to_rgb(m.rd16(a + 2 * sx as u32), &s.fmt)
             } else {
-                to_rgb(m.rd16(a + 2 * sx as u32))
+                get(m, a, sx as u32, s.bpp) & 0xff_ffff
             };
         }
     }
@@ -382,14 +407,14 @@ fn desc_size(p: u32) -> u32 {
     if mem().rd32(p) == 124 { 124 } else { 108 }
 }
 
-/// 16-bit 555 RGB: the format of surfaces that do not ask for one.
-const RGB555: [u32; 5] = [0x40, RMASK, GMASK, BMASK, 0];
+pub(super) const RGB555: [u32; 5] = [0x40, 0x7c00, 0x03e0, 0x001f, 0];
+pub(super) const RGB565: [u32; 5] = [0x40, 0xf800, 0x07e0, 0x001f, 0];
 
-/// The format of a surface of `bpp` bits that has no masks of its own: 8 a palette, 16 555,
-/// 24 and 32 0RGB.
-fn fmt_for(bpp: u32) -> [u32; 5] {
+/// Default format for a surface without masks of its own.
+pub(super) fn fmt_for(bpp: u32) -> [u32; 5] {
     match bpp {
         8 => [0x60, 0, 0, 0, 0],
+        16 if crate::game::rgb565() => RGB565,
         16 => RGB555,
         _ => [0x40, 0xff_0000, 0xff00, 0xff, 0],
     }
@@ -414,9 +439,11 @@ impl Surface {
 pub struct Info {
     pub w: u32,
     pub h: u32,
+    pub has_zbuffer: bool,
     pub pitch: u32,
     pub bpp: u32,
     pub fmt: [u32; 5],
+    pub mip: u32,
     pub pixels: u32,
     pub caps: u32,
     pub stamp: u32,
@@ -436,9 +463,11 @@ pub fn info(surface: u32) -> Option<Info> {
     Some(Info {
         w: s.w,
         h: s.h,
+        has_zbuffer: s.zbuffer != 0,
         pitch: s.pitch,
         bpp: s.bpp,
         fmt: s.fmt,
+        mip: s.mip,
         pixels: s.pixels,
         caps: s.caps,
         stamp: s.stamp,
@@ -480,8 +509,13 @@ pub fn textures_since(stamp: u32) -> Vec<u32> {
 
 /// The pixels of `surface` were written here.
 fn touched(d: &mut DirectDraw, surface: u32) {
-    if let Some(s) = d.surfaces.get_mut(&surface) {
+    let mut level = surface;
+    while let Some(s) = d.surfaces.get_mut(&level) {
         s.stamp = next_stamp();
+        if s.parent == 0 {
+            break;
+        }
+        level = s.parent;
     }
 }
 
@@ -499,7 +533,11 @@ pub fn load(dst: u32, src: u32) -> bool {
     let mut d = dd();
     let (mut a, mut b) = (dst, src);
     while let (Some(t), Some(s)) = (d.surfaces.get(&a), d.surfaces.get(&b)) {
-        if t.bytes() != s.bytes() || fourcc(&t.fmt) != fourcc(&s.fmt) {
+        if (t.w, t.h) != (s.w, s.h)
+            || !same_layout(s, t)
+            || t.bytes() != s.bytes()
+            || fourcc(&t.fmt) != fourcc(&s.fmt)
+        {
             return false;
         }
         let px = mem().slice(s.pixels, s.bytes() as usize).to_vec();
@@ -539,7 +577,9 @@ fn new_surface(d: &mut DirectDraw, w: u32, h: u32, bpp: u32, fmt: [u32; 5], caps
             caps,
             stamp: next_stamp(),
             back: 0,
+            zbuffer: 0,
             mip: 0,
+            parent: 0,
             ckey: None,
             palette: 0,
             clipper: 0,
@@ -558,15 +598,30 @@ fn dd_create_surface(c: &mut Cpu) -> u32 {
     } else {
         0
     };
+    let pf = desc.wrapping_add(0x48);
+    let requested = || [
+        m.rd32(pf + 4),
+        m.rd32(pf + 0x10),
+        m.rd32(pf + 0x14),
+        m.rd32(pf + 0x18),
+        m.rd32(pf + 0x1c),
+    ];
     let mut d = dd();
     let obj = if caps & DDSCAPS_PRIMARYSURFACE != 0 {
         let (w, h, bpp) = d.mode.unwrap_or((DESKTOP_W, DESKTOP_H, 16));
+        let mut fmt = fmt_for(bpp);
+        if bpp == 16 && flags & DDSD_PIXELFORMAT != 0 && m.rd32(pf + 0xc) == 16 {
+            let masks = requested();
+            if masks[0] & (0x40 | DDPF_FOURCC) == 0x40 && masks[1..4].iter().all(|&m| m != 0) {
+                fmt = masks;
+            }
+        }
         let prim = new_surface(
             &mut d,
             w,
             h,
             bpp,
-            fmt_for(bpp),
+            fmt,
             caps | DDSCAPS_VISIBLE | DDSCAPS_FRONTBUFFER | DDSCAPS_VIDEOMEMORY,
         );
         let backs = if flags & DDSD_BACKBUFFERCOUNT != 0 {
@@ -581,7 +636,7 @@ fn dd_create_surface(c: &mut Cpu) -> u32 {
                 w,
                 h,
                 bpp,
-                fmt_for(bpp),
+                fmt,
                 (caps & !(DDSCAPS_PRIMARYSURFACE | DDSCAPS_VISIBLE))
                     | DDSCAPS_BACKBUFFER
                     | DDSCAPS_VIDEOMEMORY,
@@ -607,14 +662,7 @@ fn dd_create_surface(c: &mut Cpu) -> u32 {
             0
         };
         let (bpp, fmt) = if flags & DDSD_PIXELFORMAT != 0 {
-            let pf = desc + 0x48;
-            let fmt = [
-                m.rd32(pf + 4),
-                m.rd32(pf + 0x10),
-                m.rd32(pf + 0x14),
-                m.rd32(pf + 0x18),
-                m.rd32(pf + 0x1c),
-            ];
+            let fmt = requested();
             let code = m.rd32(pf + 8);
             // the code counts, whatever else the flags say (NOLF leaves DDPF_RGB set beside it)
             if fmt[0] & DDPF_FOURCC != 0 && dxt::block_bytes(code).is_none() {
@@ -627,7 +675,7 @@ fn dd_create_surface(c: &mut Cpu) -> u32 {
                 _ if fmt[0] & DDPF_FOURCC != 0 => (0, [DDPF_FOURCC, code, 0, 0, 0]),
                 b @ (16 | 24 | 32) if fmt[1] | fmt[2] | fmt[3] != 0 => (b, fmt),
                 b @ (8 | 16 | 24 | 32) => (b, fmt_for(b)),
-                _ => (16, RGB555),
+                _ => (16, fmt_for(16)),
             }
         } else if caps & DDSCAPS_ZBUFFER != 0 {
             // DDSD_ZBUFFERBITDEPTH: the depth in the old descriptor's union
@@ -644,6 +692,9 @@ fn dd_create_surface(c: &mut Cpu) -> u32 {
         if w == 0 || h == 0 {
             log!("warn: CreateSurface without a size (flags {flags:#x}, caps {caps:#x})");
             return DDERR_INVALIDPARAMS;
+        }
+        if fourcc(&fmt).is_some() && flags & DDSD_CKSRCBLT != 0 {
+            return DDERR_INVALIDPIXELFORMAT;
         }
         let caps = caps | DDSCAPS_VIDEOMEMORY;
         let s = new_surface(&mut d, w, h, bpp, fmt, caps);
@@ -665,6 +716,9 @@ fn dd_create_surface(c: &mut Cpu) -> u32 {
             (lw, lh) = ((lw / 2).max(1), (lh / 2).max(1));
             let l = new_surface(&mut d, lw, lh, bpp, fmt, caps & !DDSCAPS_COMPLEX);
             d.surfaces.get_mut(&prev).unwrap().mip = l;
+            if fourcc(&fmt).is_some() {
+                d.surfaces.get_mut(&l).unwrap().parent = prev;
+            }
             prev = l;
         }
         s
@@ -699,7 +753,7 @@ fn mode_desc(p: u32, size: u32, w: u32, h: u32, bpp: u32) {
     pixel_format(p + 0x48, bpp, fmt_for(bpp));
 }
 
-fn pixel_format(p: u32, bpp: u32, fmt: [u32; 5]) {
+pub(super) fn pixel_format(p: u32, bpp: u32, fmt: [u32; 5]) {
     let m = mem();
     m.slice(p, 32).fill(0);
     m.wr32(p, 32);
@@ -938,7 +992,7 @@ static DDRAW4: &[Import] = &[
 ];
 
 /// IDirectDraw7: IDirectDraw4 and the two mode tests of DirectX 7.
-static DDRAW7: &[Import] = &[
+pub(super) static DDRAW7: &[Import] = &[
     ("IDirectDraw7::QueryInterface", 3, dd_query_interface),
     ("IDirectDraw7::AddRef", 1, add_ref),
     ("IDirectDraw7::Release", 1, release),
@@ -1006,7 +1060,10 @@ fn s_add_ref(c: &mut Cpu) -> u32 {
 }
 
 fn s_release(c: &mut Cpu) -> u32 {
-    let this = arg(c, 0);
+    release_surface(arg(c, 0))
+}
+
+fn release_surface(this: u32) -> u32 {
     let mut d = dd();
     let Some(s) = d.surfaces.get_mut(&this) else {
         return 0;
@@ -1022,11 +1079,11 @@ fn s_release(c: &mut Cpu) -> u32 {
                 break;
             };
             free(s.pixels);
-            gone.push(k);
+            gone.push((k, s.zbuffer));
             let mut l = s.mip;
             while let Some(m) = d.surfaces.remove(&l) {
                 free(m.pixels);
-                gone.push(l);
+                gone.push((l, m.zbuffer));
                 l = m.mip;
             }
             k = s.back;
@@ -1038,7 +1095,11 @@ fn s_release(c: &mut Cpu) -> u32 {
             d.primary = 0;
         }
         drop(d);
-        for k in gone {
+        for (k, zbuffer) in gone {
+            if zbuffer != 0 {
+                release_surface(zbuffer);
+            }
+            super::gdi32::end_surface_dc(k);
             super::d3d::surface_gone(k);
         }
     }
@@ -1066,9 +1127,6 @@ fn clip(dst: &Surface, src: Option<&Surface>, d: &mut [i32; 4], s: &mut [i32; 4]
 }
 
 fn fill(s: &Surface, r: [i32; 4], color: u32) {
-    if fourcc(&s.fmt).is_some() {
-        return;
-    }
     let m = mem();
     let x0 = r[0].clamp(0, s.w as i32) as u32;
     let x1 = r[2].clamp(0, s.w as i32) as u32;
@@ -1124,22 +1182,27 @@ fn pack(px: u32, fmt: &[u32; 5]) -> u32 {
 
 /// Copy src rectangle `sr` to dst rectangle `dr` (stretched if the sizes differ), skipping
 /// source pixels inside the colour key range.
-fn copy(dst: &Surface, src: &Surface, dr: [i32; 4], sr: [i32; 4], key: Option<(u32, u32)>) {
+fn copy(dst: &Surface, src: &Surface, dr: [i32; 4], sr: [i32; 4], key: Option<(u32, u32)>) -> Result<(), u32> {
     let m = mem();
     let (dw, dh, sw, sh) = (dr[2] - dr[0], dr[3] - dr[1], sr[2] - sr[0], sr[3] - sr[1]);
     if dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 {
-        return;
+        return Ok(());
     }
     if fourcc(&dst.fmt).is_some() {
-        if fourcc(&src.fmt) == fourcc(&dst.fmt) && src.bytes() == dst.bytes() {
-            let px = m.slice(src.pixels, src.bytes() as usize).to_vec();
-            m.slice(dst.pixels, px.len()).copy_from_slice(&px);
-        } else {
-            log!("warn: Blt into a compressed surface of another format or size is not done");
+        // Only a whole, identical level can be copied without encoding new blocks.
+        if src.fmt != dst.fmt || key.is_some() || (src.w, src.h) != (dst.w, dst.h)
+            || sr != [0, 0, src.w as i32, src.h as i32] || dr != sr
+        {
+            return Err(DDERR_INVALIDPARAMS);
         }
-        return;
+        let px = m.slice(src.pixels, src.bytes() as usize).to_vec();
+        m.slice(dst.pixels, px.len()).copy_from_slice(&px);
+        return Ok(());
     }
     if let Some(code) = fourcc(&src.fmt) {
+        if key.is_some() || dst.bpp == 8 {
+            return Err(DDERR_INVALIDPIXELFORMAT);
+        }
         let px = dxt::decode(m.slice(src.pixels, src.bytes() as usize), src.w, src.h, code);
         for y in 0..dh {
             let (sy, dy) = (sr[1] + y * sh / dh, dr[1] + y);
@@ -1155,11 +1218,11 @@ fn copy(dst: &Surface, src: &Surface, dr: [i32; 4], sr: [i32; 4], key: Option<(u
                 }
             }
         }
-        return;
+        return Ok(());
     }
     let bytes = (src.bpp / 8) as i32;
     // a plain copy row by row (source and destination may be the same surface)
-    if dw == sw && dh == sh && key.is_none() && src.bpp == dst.bpp {
+    if dw == sw && dh == sh && key.is_none() && same_layout(src, dst) {
         let order: Vec<i32> = if dst.pixels == src.pixels && dr[1] > sr[1] {
             (0..dh).rev().collect()
         } else {
@@ -1171,7 +1234,7 @@ fn copy(dst: &Surface, src: &Surface, dr: [i32; 4], sr: [i32; 4], key: Option<(u
             let row = m.slice(s, (sw * bytes) as usize).to_vec();
             m.slice(d, row.len()).copy_from_slice(&row);
         }
-        return;
+        return Ok(());
     }
     for y in 0..dh {
         let sy = sr[1] + y * sh / dh;
@@ -1188,10 +1251,11 @@ fn copy(dst: &Surface, src: &Surface, dr: [i32; 4], sr: [i32; 4], key: Option<(u
             if key.is_some_and(|(lo, hi)| v >= lo && v <= hi) {
                 continue;
             }
-            let v = convert_px(v, src.bpp, dst.bpp);
+            let v = convert_px(v, src, dst);
             put(m, dst.pixels + (dr[1] + y) as u32 * dst.pitch, dx as u32, dst.bpp, v);
         }
     }
+    Ok(())
 }
 
 fn s_blt(c: &mut Cpu) -> u32 {
@@ -1240,6 +1304,9 @@ fn s_blt(c: &mut Cpu) -> u32 {
         return DDERR_INVALIDPARAMS;
     };
     if flags & DDBLT_COLORFILL != 0 {
+        if fourcc(&dst.fmt).is_some() {
+            return DDERR_INVALIDPIXELFORMAT;
+        }
         let color = if fx != 0 { mem().rd32(fx + 0x50) } else { 0 };
         if trace() && fx != 0 {
             log!(
@@ -1258,7 +1325,9 @@ fn s_blt(c: &mut Cpu) -> u32 {
         if a[2] - a[0] == b[2] - b[0] && a[3] - a[1] == b[3] - b[1] {
             clip(dst, Some(s), &mut a, &mut b);
         }
-        copy(dst, s, a, b, key);
+        if let Err(e) = copy(dst, s, a, b, key) {
+            return e;
+        }
     }
     touched(&mut d, this);
     if this == d.primary {
@@ -1302,7 +1371,9 @@ fn s_blt_fast(c: &mut Cpu) -> u32 {
     let (Some(dst), Some(s)) = (d.surfaces.get(&this), d.surfaces.get(&src)) else {
         return DDERR_INVALIDPARAMS;
     };
-    copy(dst, s, a, b, key);
+    if let Err(e) = copy(dst, s, a, b, key) {
+        return e;
+    }
     touched(&mut d, this);
     if this == d.primary {
         changed(&d);
@@ -1345,15 +1416,54 @@ fn s_flip(c: &mut Cpu) -> u32 {
     OK
 }
 
+fn s_add_attached_surface(c: &mut Cpu) -> u32 {
+    let (this, attached) = (arg(c, 0), arg(c, 1));
+    let mut d = dd();
+    let Some(z) = d.surfaces.get(&attached) else {
+        return DDERR_INVALIDPARAMS;
+    };
+    if z.caps & DDSCAPS_ZBUFFER == 0 {
+        return OK; // Other explicit attachments remain unmodelled.
+    }
+    let Some(target) = d.surfaces.get_mut(&this) else {
+        return DDERR_INVALIDPARAMS;
+    };
+    if target.zbuffer == attached {
+        return DDERR_SURFACEALREADYATTACHED;
+    }
+    if target.caps & DDSCAPS_ZBUFFER != 0 || target.zbuffer != 0 {
+        return DDERR_CANNOTATTACHSURFACE;
+    }
+    target.zbuffer = attached;
+    d.surfaces.get_mut(&attached).unwrap().refs += 1;
+    OK
+}
+
+fn s_delete_attached_surface(c: &mut Cpu) -> u32 {
+    let (this, attached) = (arg(c, 0), arg(c, 2));
+    let mut d = dd();
+    if let Some(target) = d.surfaces.get_mut(&this)
+        && attached != 0
+        && target.zbuffer == attached
+    {
+        target.zbuffer = 0;
+        drop(d);
+        release_surface(attached);
+    }
+    OK
+}
+
 fn s_get_attached_surface(c: &mut Cpu) -> u32 {
     let (this, caps, out) = (arg(c, 0), arg(c, 1), arg(c, 2));
     let want = mem().rd32(caps);
     let mut d = dd();
-    let (back, mip) = d.surfaces.get(&this).map_or((0, 0), |s| (s.back, s.mip));
-    let found = if want & DDSCAPS_MIPMAP != 0 {
-        mip
+    let s = d.surfaces.get(&this);
+    let found = if want & DDSCAPS_ZBUFFER != 0 {
+        s.map_or(0, |s| s.zbuffer)
+    } else if want & DDSCAPS_MIPMAP != 0 {
+        s.map_or(0, |s| s.mip)
     } else if want & (DDSCAPS_BACKBUFFER | DDSCAPS_FLIP) != 0 {
-        back
+        s.map_or(0, |s| s.back)
     } else {
         0
     };
@@ -1374,14 +1484,16 @@ fn s_get_attached_surface(c: &mut Cpu) -> u32 {
     }
 }
 
-/// EnumAttachedSurfaces(context, callback): the back buffer or the next mipmap level, with its
+/// EnumAttachedSurfaces(context, callback): each attached surface with its
 /// descriptor (DDSURFACEDESC2 for every interface: the game reads what it knows).
 fn s_enum_attached_surfaces(c: &mut Cpu) -> u32 {
     let (this, ctx, cb) = (arg(c, 0), arg(c, 1), arg(c, 2));
     let found: Vec<u32> = {
         let d = dd();
-        let s = d.surfaces.get(&this);
-        [s.map_or(0, |s| s.back), s.map_or(0, |s| s.mip)]
+        let Some(s) = d.surfaces.get(&this) else {
+            return OK;
+        };
+        [s.back, s.mip, s.zbuffer]
             .into_iter()
             .filter(|&k| k != 0 && k != this && d.surfaces.contains_key(&k))
             .collect()
@@ -1391,7 +1503,11 @@ fn s_enum_attached_surfaces(c: &mut Cpu) -> u32 {
         mem().wr32(desc, 124);
         {
             let mut d = dd();
-            d.surfaces.get_mut(&k).unwrap().refs += 1;
+            // A previous callback may have detached and released this surface.
+            let Some(s) = d.surfaces.get_mut(&k) else {
+                continue;
+            };
+            s.refs += 1;
             surface_desc(&d, k, desc, None);
         }
         if guest_call(c, cb, &[k, desc, ctx]) == 0 {
@@ -1466,7 +1582,7 @@ fn s_get_pixel_format(c: &mut Cpu) -> u32 {
     let (bpp, fmt) = dd()
         .surfaces
         .get(&arg(c, 0))
-        .map_or((16, RGB555), |s| (s.bpp, s.fmt));
+        .map_or((16, fmt_for(16)), |s| (s.bpp, s.fmt));
     pixel_format(arg(c, 1), bpp, fmt);
     OK
 }
@@ -1478,13 +1594,13 @@ fn s_lock(c: &mut Cpu) -> u32 {
     let Some(s) = d.surfaces.get(&this) else {
         return DDERR_INVALIDPARAMS;
     };
+    if fourcc(&s.fmt).is_some() && r.is_some_and(|r| r != [0, 0, s.w as i32, s.h as i32]) {
+        // A compressed lock reports the whole level's linear size.
+        return DDERR_INVALIDPARAMS;
+    }
     let at = r.map_or(s.pixels, |r| {
         let (x, y) = (r[0] as u32, r[1] as u32);
-        s.pixels
-            + match fourcc(&s.fmt) {
-                Some(code) => y / 4 * s.pitch + x / 4 * dxt::block_bytes(code).unwrap_or(0),
-                None => y * s.pitch + x * s.bpp / 8,
-            }
+        s.pixels + y * s.pitch + x * s.bpp / 8
     });
     surface_desc(&d, this, desc, Some(at));
     OK
@@ -1505,8 +1621,12 @@ fn s_set_color_key(c: &mut Cpu) -> u32 {
     let Some(s) = d.surfaces.get_mut(&this) else {
         return DDERR_INVALIDPARAMS;
     };
+    if fourcc(&s.fmt).is_some() {
+        return DDERR_INVALIDPIXELFORMAT;
+    }
     if flags & DDCKEY_SRCBLT != 0 {
         s.ckey = (key != 0).then(|| (mem().rd32(key), mem().rd32(key + 4)));
+        touched(&mut d, this);
     }
     OK
 }
@@ -1556,7 +1676,12 @@ fn s_get_clipper(c: &mut Cpu) -> u32 {
 fn s_get_dc(c: &mut Cpu) -> u32 {
     let this = arg(c, 0);
     sync(this);
-    let dc = if dd().surfaces.contains_key(&this) {
+    let d = dd();
+    let dc = if let Some(s) = d.surfaces.get(&this) {
+        if fourcc(&s.fmt).is_some() {
+            return DDERR_INVALIDPIXELFORMAT;
+        }
+        super::gdi32::begin_surface_dc(this);
         this
     } else {
         super::gdi32::SCREEN_DC
@@ -1567,6 +1692,7 @@ fn s_get_dc(c: &mut Cpu) -> u32 {
 
 /// ReleaseDC: what GDI drew into the primary surface is shown.
 fn s_release_dc(c: &mut Cpu) -> u32 {
+    super::gdi32::end_surface_dc(arg(c, 0));
     let mut d = dd();
     touched(&mut d, arg(c, 0));
     if arg(c, 0) == d.primary {
@@ -1575,30 +1701,29 @@ fn s_release_dc(c: &mut Cpu) -> u32 {
     OK
 }
 
-/// The pixels of the surface behind a device context from GetDC: (address, width, height,
-/// pitch, bits per pixel), 16-bit pixels being 555.
-pub fn surface_of_dc(dc: u32) -> Option<(u32, u32, u32, u32, u32)> {
-    dd().surfaces
-        .get(&dc)
-        .map(|s| (s.pixels, s.w, s.h, s.pitch, s.bpp))
-}
-
 fn s_get_dd_interface(c: &mut Cpu) -> u32 {
     mem().wr32(arg(c, 1), new_ddraw(false));
     OK
 }
 
-static SURFACE: &[Import] = &[
+pub(super) static SURFACE: &[Import] = &[
     ("IDirectDrawSurface::QueryInterface", 3, s_query_interface),
     ("IDirectDrawSurface::AddRef", 1, s_add_ref),
     ("IDirectDrawSurface::Release", 1, s_release),
-    // a z-buffer: Direct3D's depth is its own
-    ("IDirectDrawSurface::AddAttachedSurface", 2, ok),
+    (
+        "IDirectDrawSurface::AddAttachedSurface",
+        2,
+        s_add_attached_surface,
+    ),
     ("IDirectDrawSurface::AddOverlayDirtyRect", 2, unsupported),
     ("IDirectDrawSurface::Blt", 6, s_blt),
     ("IDirectDrawSurface::BltBatch", 4, unsupported),
     ("IDirectDrawSurface::BltFast", 6, s_blt_fast),
-    ("IDirectDrawSurface::DeleteAttachedSurface", 3, ok),
+    (
+        "IDirectDrawSurface::DeleteAttachedSurface",
+        3,
+        s_delete_attached_surface,
+    ),
     (
         "IDirectDrawSurface::EnumAttachedSurfaces",
         3,
@@ -1758,6 +1883,28 @@ pub const IMPORTS: &[Import] = &[
 mod tests {
     use super::*;
 
+    #[test]
+    fn rgb_masks_and_number_font_separator() {
+        for (fmt, red, green) in [(RGB555, 0x7c00, 0x03e0), (RGB565, 0xf800, 0x07e0)] {
+            for (rgb, pixel) in [(0xff0000, red), (0x00ff00, green), (0xff, 31)] {
+                assert_eq!(from_rgb(rgb, &fmt), pixel);
+                assert_eq!(to_rgb(pixel, &fmt), rgb);
+            }
+            for p in 0..=u16::MAX {
+                assert_eq!(from_rgb(to_rgb(p, &fmt), &fmt), p & (red | green | 31));
+            }
+        }
+        // lithtech.exe 0x45d504 truncates after scaling to the channel maximum.
+        let engine = |fmt: [u32; 5]| -> u16 {
+            fmt[1..4].iter().map(|m| {
+                let shift = m.trailing_zeros();
+                ((8 * (m >> shift) / 255) << shift) as u16
+            }).sum()
+        };
+        assert_eq!(engine(RGB555), 0);
+        assert_eq!(to_rgb(engine(RGB565), &RGB565), 0x000400);
+    }
+
     /// A DirectDraw 4 game's calls as it makes them (through guest memory): a mipmapped 565
     /// texture described in a DDSURFACEDESC2, its smaller levels walked, its stamp changed by a
     /// write, loaded from another texture as Direct3D's Load does; a 16-bit blit onto a 32-bit
@@ -1799,9 +1946,8 @@ mod tests {
             assert_eq!(call(dd_create_surface, &[0, desc, out, 0]), OK);
             m.rd32(out)
         };
-        let rgb565 = [0x40, 0xf800, 0x07e0, 0x001f, 0];
         let mipmapped = DDSCAPS_TEXTURE | DDSCAPS_MIPMAP | DDSCAPS_COMPLEX;
-        let tex = surface(&mut call, 64, 32, mipmapped, rgb565, 16);
+        let tex = surface(&mut call, 64, 32, mipmapped, RGB565, 16);
 
         // its descriptor in the caller's size, with the masks asked for and three levels
         m.slice(desc, 124).fill(0);
@@ -1840,7 +1986,7 @@ mod tests {
         assert_ne!(m.rd32(value), before);
 
         // Direct3D's Load: the pixels of every level from a texture of the same size
-        let src = surface(&mut call, 64, 32, mipmapped, rgb565, 16);
+        let src = surface(&mut call, 64, 32, mipmapped, RGB565, 16);
         let src_px = info(src).unwrap().pixels;
         m.wr16(src_px, 0x07e0);
         let small = dd().surfaces[&src].mip;
@@ -1851,11 +1997,55 @@ mod tests {
         assert_eq!(m.rd16(info(tex_small).unwrap().pixels), 0x001f);
 
         // a 555 pixel blitted onto a 32-bit surface: 0RGB
-        let a = surface(&mut call, 4, 4, 0, [0x40, RMASK, GMASK, BMASK, 0], 16);
+        let a = surface(&mut call, 4, 4, 0, RGB555, 16);
         let b = surface(&mut call, 4, 4, 0, [0x40, 0xff_0000, 0xff00, 0xff, 0], 32);
         m.wr16(info(a).unwrap().pixels, 0x7c00);
         assert_eq!(call(s_blt, &[b, 0, a, 0, 0, 0]), OK);
         assert_eq!(m.rd32(info(b).unwrap().pixels), 0xff_0000);
+
+        // Source keys and DDBLTFX fills are native values. Apply the key before conversion.
+        let green = surface(&mut call, 4, 4, 0, RGB565, 16);
+        let gp = info(green).unwrap().pixels;
+        let fx = alloc(100);
+        m.wr32(fx + 0x50, 0x07e0);
+        assert_eq!(call(s_blt, &[green, 0, 0, 0, DDBLT_COLORFILL, fx]), OK);
+        assert_eq!(m.rd16(gp + 2), 0x07e0);
+        m.wr16(gp, 0xf800);
+        m.wr32(fx, 0xf800);
+        m.wr32(fx + 4, 0xf800);
+        assert_eq!(call(s_set_color_key, &[green, DDCKEY_SRCBLT, fx]), OK);
+        m.wr32(info(b).unwrap().pixels, 0x123456);
+        assert_eq!(call(s_blt, &[b, 0, green, 0, DDBLT_KEYSRC, 0]), OK);
+        assert_eq!(m.rd32(info(b).unwrap().pixels), 0x123456);
+        assert_eq!(m.rd32(info(b).unwrap().pixels + 4), 0xff00);
+        assert_eq!(call(s_blt, &[a, 0, green, 0, 0, 0]), OK);
+        assert_eq!(m.rd32(info(a).unwrap().pixels), 0x03e0_7c00);
+        assert_eq!(call(s_blt, &[green, 0, a, 0, 0, 0]), OK);
+        assert_eq!(m.rd32(gp), 0x07e0_f800);
+        assert_eq!(call(s_get_dc, &[green, out]), OK);
+        let dc = m.rd32(out);
+        let gdi = super::super::gdi32::IMPORTS;
+        let pat = gdi.iter().find(|i| i.0 == "PatBlt").unwrap().2;
+        assert_eq!(call(pat, &[dc, 0, 0, 1, 1, 0xff0062]), 1);
+        assert_eq!(m.rd16(gp), 0xffff);
+        let brush = gdi.iter().find(|i| i.0 == "CreateSolidBrush").unwrap().2;
+        let select = gdi.iter().find(|i| i.0 == "SelectObject").unwrap().2;
+        let red = call(brush, &[0xff]);
+        call(select, &[dc, red]);
+        call(pat, &[dc, 0, 0, 1, 1, 0xf00021]);
+        assert_eq!(m.rd16(gp), 0xf800);
+        let stretch = gdi.iter().find(|i| i.0 == "StretchDIBits").unwrap().2;
+        m.slice(fx, 100).fill(0);
+        m.wr32(fx, 40);
+        m.wr32(fx + 4, 1);
+        m.wr32(fx + 8, 1);
+        m.wr16(fx + 14, 16);
+        m.wr16(fx + 60, 0x03e0); // BI_RGB is always 555
+        call(stretch, &[dc, 0, 0, 1, 1, 0, 0, 1, 1, fx + 60, fx, 0, 0xcc0020]);
+        assert_eq!(m.rd16(gp), 0x07e0);
+        assert_eq!(call(s_release_dc, &[green, dc]), OK);
+        assert!(super::super::gdi32::dib_of(dc).is_none());
+        call(gdi.iter().find(|i| i.0 == "DeleteObject").unwrap().2, &[red]);
 
         // compressed, as NOLF's renderer asks: DDPF_RGB left beside the code. Its descriptor
         // gives the size in blocks (the game compares it), a blit onto a texture decodes it
@@ -1868,7 +2058,7 @@ mod tests {
             m.wr32(desc + 0x48, 32);
             m.wr32(desc + 0x48 + 4, 0x40 | DDPF_FOURCC);
             m.wr32(desc + 0x48 + 8, code);
-            m.wr32(desc + 0x68, DDSCAPS_TEXTURE);
+            m.wr32(desc + 0x68, mipmapped);
             call(dd_create_surface, &[0, desc, out, 0])
         };
         assert_eq!(dxt1(&mut call, dxt::DXT1), OK);
@@ -1884,6 +2074,45 @@ mod tests {
         assert_eq!(call(s_blt, &[tex, 0, z, 0, 0x10, 0]), OK);
         assert_eq!((m.rd16(pixels), m.rd16(pixels + 2 * 4)), (0x07e0, 0));
         assert_eq!(dxt1(&mut call, u32::from_le_bytes(*b"YUY2")), DDERR_INVALIDPIXELFORMAT);
+        assert_eq!(call(s_get_dc, &[z, out]), DDERR_INVALIDPIXELFORMAT);
+        assert_eq!(call(s_set_color_key, &[z, DDCKEY_SRCBLT, fx]), DDERR_INVALIDPIXELFORMAT);
+        assert_eq!(call(s_blt, &[z, 0, 0, 0, DDBLT_COLORFILL, fx]), DDERR_INVALIDPIXELFORMAT);
+        assert_eq!(call(s_blt, &[z, 0, tex, 0, 0, 0]), DDERR_INVALIDPARAMS);
+        assert_eq!(m.rd32(blocks), 0x07e0);
+        for code in [dxt::DXT1, dxt::DXT3, dxt::DXT5] {
+            assert_eq!(dxt1(&mut call, code), OK);
+            let root = m.rd32(out);
+            let before = stamp(root);
+            let mut level = root;
+            // Single-bit patterns distinguish levels without selecting DXT1 transparency.
+            for k in 0..6 {
+                let i = info(level).unwrap();
+                m.slice(i.pixels, dxt::size(i.w, i.h, code) as usize).fill(1 << k);
+                if k != 0 {
+                    call(s_unlock, &[level, 0]);
+                }
+                level = i.mip;
+            }
+            assert_ne!(stamp(root), before, "lower mip write must invalidate upload");
+            let mut levels = Vec::new();
+            let (last, alpha) = super::super::d3d::dxt_levels(&info(root).unwrap(), code, |k, w, h, bytes| {
+                assert!(bytes.iter().all(|&b| b == 1 << k));
+                assert_eq!(bytes.len(), dxt::size(w, h, code) as usize);
+                levels.push((w, h));
+            });
+            assert_eq!(levels, [(64, 32), (32, 16), (16, 8), (8, 4), (4, 2), (2, 1)]);
+            assert_eq!((last, alpha), (5, code != dxt::DXT1));
+        }
+        // A whole level copies as blocks, partial locks and blits cannot overrun it.
+        assert_eq!(dxt1(&mut call, dxt::DXT1), OK);
+        let other = m.rd32(out);
+        assert_eq!(call(s_blt, &[other, 0, z, 0, 0, 0]), OK);
+        assert_eq!(m.rd32(info(other).unwrap().pixels), 0x07e0);
+        m.slice(fx, 16).fill(0);
+        m.wr32(fx + 8, 4);
+        m.wr32(fx + 12, 4);
+        assert_eq!(call(s_lock, &[z, fx, desc, 0, 0]), DDERR_INVALIDPARAMS);
+        assert_eq!(call(s_blt, &[other, fx, z, fx, 0, 0]), DDERR_INVALIDPARAMS);
         // alpha and colour into 1555 and 4444
         assert_eq!(pack(0x80ff_0000, &[0x41, 0x7c00, 0x3e0, 0x1f, 0x8000]), 0x801f);
         assert_eq!(pack(0x1100_00ff, &[0x41, 0xf00, 0xf0, 0xf, 0xf000]), 0x1f00);

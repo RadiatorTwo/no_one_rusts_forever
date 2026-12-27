@@ -1,3 +1,21 @@
 # What is known about the game, by address of the reference version (hex): name and a short
 # description; "?" marks a guess. Only addresses, names and descriptions: nothing of the EXE.
 # 0x401000 entry_example  the program's entry
+
+# lithtech.exe
+0x45d504 ScalePixelChannel  Floor of v * (2^bits - 1) / 255
+
+# cshell.dll (preferred base 0x10000000)
+0x1009de9b DrawAmmoCounter  Draw %d/%d with shadow and yellow number fonts through 0x1009df23
+0x100ed4b0 ScanBitmapFont  Find glyph boundaries at black columns
+0x1011b458 NumberFontBack  Ammunition counter shadow
+0x1011b45c NumberFontFore  Ammunition counter foreground
+
+# d3d.ren (preferred base 0x10000000)
+0x10037ef0 SelectTextureFormat  Choose compressed format if enabled and enumerated
+0x100385a0 UseTextureFormat  Use selected DXT texture format
+0x1003a684 CheckTextureSize  Check texture data size
+0x1003a7e7 CheckLinearSize  Compare compressed surface linear size
+0x1003adfb EnumTextureFormats  Collect Direct3D texture formats
+0x1006b34a DynamicLightChannel  Transform colour channel c to 2c - 255
+0x10079e30 CompressedTextureSize  Compute DXT level size

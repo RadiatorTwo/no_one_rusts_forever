@@ -285,6 +285,18 @@ pub fn textures() -> Row {
     )
 }
 
+pub static SMOOTH_DXT1: super::setting::Setting =
+    super::setting::Setting::new("SmoothDXT1", "", true);
+
+pub fn smooth_dxt1() -> Row {
+    Row::on_off(
+        "Reduce banding",
+        "Smooth small colour differences in DXT1 textures",
+        || SMOOTH_DXT1.get(),
+        |on| SMOOTH_DXT1.set(on),
+    )
+}
+
 /// Widescreen for a Direct3D game (`d3d::WIDESCREEN`, the game calls `d3d::wide_view` while
 /// it draws a 3D view): more to the left and right, nothing stretched, menus and the HUD in
 /// the 4:3 middle.
