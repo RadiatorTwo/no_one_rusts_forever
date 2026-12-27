@@ -631,9 +631,14 @@ impl Record {
     }
 }
 
+/// Held by a test whose DirectMusic player must not be moved on by others.
+#[cfg(test)]
+pub(super) static MIX_TEST: Mutex<()> = Mutex::new(());
+
 /// For tests: mix `n` frames at `rate` now, as the output would.
 #[cfg(test)]
 pub(crate) fn mix_now(n: usize, rate: u32) -> Vec<[f32; 2]> {
+    let _alone = MIX_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let mut m = mixer();
     m.out_rate = rate;
     let mut out = vec![[0.0; 2]; n];

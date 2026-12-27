@@ -12,6 +12,8 @@
 //! whenever its pixels are written here; before the pixels are read or written here, what
 //! Direct3D drew into them is written back (`sync`). A blit onto a picture Direct3D drew is
 //! drawn by GL instead (`d3d::blit`), and a flip of such a picture shows it from the GPU.
+//! A fill of the whole surface reads nothing back, and fills and blits onto a render target
+//! whose pixels are current are repeated by GL, so that they need not be loaded into it again.
 
 use super::user32::{DESKTOP_H, DESKTOP_W};
 use super::{Import, alloc, arg, com_new, dxt, free, guest_call, log, mem, new_cstr};
@@ -482,6 +484,13 @@ fn sync(surface: u32) {
     super::d3d::flush(surface);
 }
 
+/// For `--readback-log`: the game's call that may make pixels move between here and GL.
+fn note_call(c: &Cpu, what: &'static str, r: Option<[i32; 4]>) {
+    if super::d3d::readback_log() {
+        super::d3d::CALL.set((what, mem().rd32(c.r[recomp::rt::ESP]), r));
+    }
+}
+
 /// A new value for `Surface::stamp`, unique among all surfaces (a surface made where a freed
 /// one was is not taken for it).
 fn next_stamp() -> u32 {
@@ -507,8 +516,8 @@ pub fn textures_since(stamp: u32) -> Vec<u32> {
         .collect()
 }
 
-/// The pixels of `surface` were written here.
-fn touched(d: &mut DirectDraw, surface: u32) {
+/// The pixels of `surface` were written here. Returns their new stamp.
+fn touched(d: &mut DirectDraw, surface: u32) -> u32 {
     let mut level = surface;
     while let Some(s) = d.surfaces.get_mut(&level) {
         s.stamp = next_stamp();
@@ -517,13 +526,12 @@ fn touched(d: &mut DirectDraw, surface: u32) {
         }
         level = s.parent;
     }
+    d.surfaces.get(&surface).map_or(0, |s| s.stamp)
 }
 
 /// The pixels of `surface` were written by Direct3D's write-back: their new stamp.
 pub fn mark_written(surface: u32) -> u32 {
-    let mut d = dd();
-    touched(&mut d, surface);
-    d.surfaces.get(&surface).map_or(0, |s| s.stamp)
+    touched(&mut dd(), surface)
 }
 
 /// Copy `src`'s pixels into `dst` (IDirect3DTexture2::Load; same size and format, and their
@@ -1126,18 +1134,99 @@ fn clip(dst: &Surface, src: Option<&Surface>, d: &mut [i32; 4], s: &mut [i32; 4]
     }
 }
 
+/// The part of `r` inside the surface.
+fn inside(s: &Surface, r: [i32; 4]) -> [i32; 4] {
+    let (w, h) = (s.w as i32, s.h as i32);
+    [r[0].clamp(0, w), r[1].clamp(0, h), r[2].clamp(0, w), r[3].clamp(0, h)]
+}
+
 fn fill(s: &Surface, r: [i32; 4], color: u32) {
     let m = mem();
-    let x0 = r[0].clamp(0, s.w as i32) as u32;
-    let x1 = r[2].clamp(0, s.w as i32) as u32;
-    let y0 = r[1].clamp(0, s.h as i32) as u32;
-    let y1 = r[3].clamp(0, s.h as i32) as u32;
+    let [x0, y0, x1, y1] = inside(s, r).map(|v| v as u32);
+    if x0 >= x1 {
+        return;
+    }
     for y in y0..y1 {
         let row = s.pixels + y * s.pitch;
+        if s.bpp == 16 {
+            let px = (color as u16).to_le_bytes();
+            for p in m.slice(row + 2 * x0, 2 * (x1 - x0) as usize).chunks_exact_mut(2) {
+                p.copy_from_slice(&px);
+            }
+            continue;
+        }
         for x in x0..x1 {
             put(m, row, x, s.bpp, color);
         }
     }
+}
+
+/// Blt with DDBLT_COLORFILL. What Direct3D drew is read back only for a part of the surface
+/// that GL cannot fill exactly: a fill of all of it leaves nothing of the old picture.
+fn color_fill(this: u32, dr: Option<[i32; 4]>, fx: u32) -> u32 {
+    let color = if fx != 0 { mem().rd32(fx + 0x50) } else { 0 };
+    if trace() && fx != 0 {
+        log!(
+            "  fill {color:#x} (DDBLTFX size {}, at 0x48: {:#x})",
+            mem().rd32(fx),
+            mem().rd32(fx + 0x48)
+        );
+    }
+    let (r, whole) = {
+        let d = dd();
+        let Some(dst) = d.surfaces.get(&this) else {
+            return DDERR_INVALIDPARAMS;
+        };
+        if fourcc(&dst.fmt).is_some() {
+            return DDERR_INVALIDPIXELFORMAT;
+        }
+        let all = [0, 0, dst.w as i32, dst.h as i32];
+        let r = inside(dst, dr.unwrap_or(all));
+        (r, r == all)
+    };
+    if whole {
+        super::d3d::discard(this);
+    } else if super::d3d::fill(this, r, color) {
+        return OK;
+    } else {
+        sync(this);
+    }
+    let mut d = dd();
+    let Some(dst) = d.surfaces.get(&this) else {
+        return DDERR_INVALIDPARAMS;
+    };
+    let before = dst.stamp;
+    fill(dst, r, color);
+    let after = touched(&mut d, this);
+    if this == d.primary {
+        changed(&d);
+    }
+    drop(d);
+    super::d3d::repeat_fill(this, (before, after), r, whole, color);
+    OK
+}
+
+/// Copy as `copy` does, mark the pixels written, and let GL repeat it if this is the render
+/// target.
+fn copy_blt(this: u32, src: u32, a: [i32; 4], b: [i32; 4], key: Option<(u32, u32)>) -> u32 {
+    let mut d = dd();
+    let (Some(dst), Some(s)) = (d.surfaces.get(&this), d.surfaces.get(&src)) else {
+        return DDERR_INVALIDPARAMS;
+    };
+    if let Err(e) = copy(dst, s, a, b, key) {
+        return e;
+    }
+    let plain = this != src && same_layout(s, dst) && s.bpp != 8 && fourcc(&s.fmt).is_none();
+    let before = dst.stamp;
+    let after = touched(&mut d, this);
+    if this == d.primary {
+        changed(&d);
+    }
+    drop(d);
+    if plain {
+        super::d3d::repeat_blit(this, (before, after), src, a, b, key);
+    }
+    OK
 }
 
 /// The pixel at `x` of a row.
@@ -1270,6 +1359,11 @@ fn s_blt(c: &mut Cpu) -> u32 {
     if trace() {
         log!("Blt {this:#x} {dr:?} <- {src:#x} {sr:?} flags {flags:#x}");
     }
+    let filling = flags & DDBLT_COLORFILL != 0;
+    note_call(c, if filling { "Blt fill" } else { "Blt" }, dr);
+    if filling {
+        return color_fill(this, dr, fx);
+    }
     let full = |s: &Surface| [0, 0, s.w as i32, s.h as i32];
     let key_of = |s: &Surface| {
         if flags & DDBLT_KEYSRCOVERRIDE != 0 && fx != 0 {
@@ -1281,7 +1375,7 @@ fn s_blt(c: &mut Cpu) -> u32 {
         }
     };
     // onto a Direct3D picture not written back yet: drawn by GL, the pixels stay behind
-    if flags & DDBLT_COLORFILL == 0 && super::d3d::ahead(this) {
+    if super::d3d::ahead(this) {
         sync(src);
         let d = dd();
         let (Some(dst), Some(s)) = (d.surfaces.get(&this), d.surfaces.get(&src)) else {
@@ -1299,41 +1393,17 @@ fn s_blt(c: &mut Cpu) -> u32 {
     }
     sync(this);
     sync(src);
-    let mut d = dd();
-    let Some(dst) = d.surfaces.get(&this) else {
+    let d = dd();
+    let (Some(dst), Some(s)) = (d.surfaces.get(&this), d.surfaces.get(&src)) else {
         return DDERR_INVALIDPARAMS;
     };
-    if flags & DDBLT_COLORFILL != 0 {
-        if fourcc(&dst.fmt).is_some() {
-            return DDERR_INVALIDPIXELFORMAT;
-        }
-        let color = if fx != 0 { mem().rd32(fx + 0x50) } else { 0 };
-        if trace() && fx != 0 {
-            log!(
-                "  fill {color:#x} (DDBLTFX size {}, at 0x48: {:#x})",
-                mem().rd32(fx),
-                mem().rd32(fx + 0x48)
-            );
-        }
-        fill(dst, dr.unwrap_or(full(dst)), color);
-    } else {
-        let Some(s) = d.surfaces.get(&src) else {
-            return DDERR_INVALIDPARAMS;
-        };
-        let key = key_of(s);
-        let (mut a, mut b) = (dr.unwrap_or(full(dst)), sr.unwrap_or(full(s)));
-        if a[2] - a[0] == b[2] - b[0] && a[3] - a[1] == b[3] - b[1] {
-            clip(dst, Some(s), &mut a, &mut b);
-        }
-        if let Err(e) = copy(dst, s, a, b, key) {
-            return e;
-        }
+    let key = key_of(s);
+    let (mut a, mut b) = (dr.unwrap_or(full(dst)), sr.unwrap_or(full(s)));
+    if a[2] - a[0] == b[2] - b[0] && a[3] - a[1] == b[3] - b[1] {
+        clip(dst, Some(s), &mut a, &mut b);
     }
-    touched(&mut d, this);
-    if this == d.primary {
-        changed(&d);
-    }
-    OK
+    drop(d);
+    copy_blt(this, src, a, b, key)
 }
 
 fn s_blt_fast(c: &mut Cpu) -> u32 {
@@ -1345,6 +1415,7 @@ fn s_blt_fast(c: &mut Cpu) -> u32 {
         rect(arg(c, 4)),
         arg(c, 5),
     );
+    note_call(c, "BltFast", sr);
     sync(src);
     let d = dd();
     let (Some(dst), Some(s)) = (d.surfaces.get(&this), d.surfaces.get(&src)) else {
@@ -1367,18 +1438,7 @@ fn s_blt_fast(c: &mut Cpu) -> u32 {
         return OK;
     }
     sync(this);
-    let mut d = dd();
-    let (Some(dst), Some(s)) = (d.surfaces.get(&this), d.surfaces.get(&src)) else {
-        return DDERR_INVALIDPARAMS;
-    };
-    if let Err(e) = copy(dst, s, a, b, key) {
-        return e;
-    }
-    touched(&mut d, this);
-    if this == d.primary {
-        changed(&d);
-    }
-    OK
+    copy_blt(this, src, a, b, key)
 }
 
 fn s_flip(c: &mut Cpu) -> u32 {
@@ -1387,8 +1447,10 @@ fn s_flip(c: &mut Cpu) -> u32 {
     let back = dd().surfaces.get(&this).map_or(0, |s| s.back);
     // a picture Direct3D drew is shown from the GPU as it is, not read back into the surface
     // first: the surface's pixels stay behind until something reads them
+    note_call(c, "Flip", None);
     super::d3d::finish();
     let drawn = super::d3d::ahead(back);
+    super::d3d::log_flip(drawn);
     if !drawn {
         sync(this);
         sync(back);
@@ -1589,7 +1651,10 @@ fn s_get_pixel_format(c: &mut Cpu) -> u32 {
 
 fn s_lock(c: &mut Cpu) -> u32 {
     let (this, r, desc) = (arg(c, 0), rect(arg(c, 1)), arg(c, 2));
-    sync(this);
+    note_call(c, "Lock", r);
+    if !r.is_some_and(|r| super::d3d::lock_part(this, r)) {
+        sync(this);
+    }
     let d = dd();
     let Some(s) = d.surfaces.get(&this) else {
         return DDERR_INVALIDPARAMS;
@@ -1608,10 +1673,12 @@ fn s_lock(c: &mut Cpu) -> u32 {
 
 fn s_unlock(c: &mut Cpu) -> u32 {
     let mut d = dd();
-    touched(&mut d, arg(c, 0));
+    let stamp = touched(&mut d, arg(c, 0));
     if arg(c, 0) == d.primary {
         changed(&d);
     }
+    drop(d);
+    super::d3d::unlock_part(arg(c, 0), stamp);
     OK
 }
 
@@ -1675,6 +1742,7 @@ fn s_get_clipper(c: &mut Cpu) -> u32 {
 /// Smacker's videos).
 fn s_get_dc(c: &mut Cpu) -> u32 {
     let this = arg(c, 0);
+    note_call(c, "GetDC", None);
     sync(this);
     let d = dd();
     let dc = if let Some(s) = d.surfaces.get(&this) {

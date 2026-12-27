@@ -1,20 +1,29 @@
 //! LithTech's DirectMusic interfaces. Guest objects and the performance have
 //! separate locks. Guest calls may enter Load recursively, so hold neither
 //! lock across a stream or loader call. Only the guest side takes both locks,
-//! in object -> player order.
+//! in object -> player order. The cache of parsed files has a lock of its own,
+//! taken while neither is needed and never held over a guest call.
+//!
+//! Pointers from the guest are only looked up, never trusted: an unknown or
+//! released object answers an error, null where a result goes E_POINTER.
 use super::dshow::{guid, read_guid, wide_str};
 use super::{Cpu, Import, alloc, arg, com_new, dsound, free, guest_call, kernel32, lock, log, mem};
 use crate::dmusic::{
     self as dm, Bank, Choices, Download, Loader, Performance, Reference, Segment, Style, Which,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Error, Result};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, LazyLock, Mutex, Once, Weak};
 
 const FAIL: u32 = 0x80004005;
 const NO_INTERFACE: u32 = 0x80004002;
 const NOT_IMPL: u32 = 0x80004001;
 const INVALID: u32 = 0x80070057;
+const POINTER: u32 = 0x80004003;
+const NOT_INIT: u32 = 0x88781162;
+const ALREADY_INITED: u32 = 0x88781151;
+const CANNOT_FREE: u32 = 0x88781205;
 type Guid = [u8; 16];
 const fn music(n: u32) -> Guid {
     guid(
@@ -79,6 +88,10 @@ const NOTIFICATION: Guid = music(0x99);
 const MASTER: Guid = music(0xb1);
 const DOWNLOAD: Guid = music(0xa7);
 
+/// Are these pointer arguments of a call not null?
+fn given(c: &Cpu, args: &[u32]) -> bool {
+    args.iter().all(|&n| arg(c, n) != 0)
+}
 fn put_guid(p: u32, id: Guid) {
     mem().slice(p, 16).copy_from_slice(&id);
 }
@@ -107,6 +120,18 @@ impl Loader for &Resources {
             .ok_or_else(|| Error::other("missing collection"))
     }
 }
+impl Resources {
+    /// The same objects under the same names?
+    fn same(&self, other: &Self) -> bool {
+        fn same<T>(a: &BTreeMap<Reference, Arc<T>>, b: &BTreeMap<Reference, Arc<T>>) -> bool {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|((r, x), (s, y))| r == s && Arc::ptr_eq(x, y))
+        }
+        same(&self.styles, &other.styles) && same(&self.banks, &other.banks)
+    }
+}
 enum Asset {
     Segment(Segment),
     Style(Arc<Style>),
@@ -117,6 +142,59 @@ struct File {
     name: String,
     asset: Asset,
     resources: Resources,
+}
+
+/// The parsed files that are in use, by the SHA-256 of their bytes, so that
+/// each is held once. LithTech's loader finds an object only by the GUID in
+/// its file. The game's DLS files have none, so it loads them again for every
+/// segment that refers to them. It asks for segments by name, loads them again
+/// at every level start and keeps the old ones until the exit. Names and the
+/// GUIDs of references do not tell files apart: themes have collections of the
+/// same name and GUID with other contents.
+struct Cache {
+    banks: Shared<Weak<Bank>>,
+    styles: Shared<Weak<Style>>,
+    /// What a file refers to is not in its bytes: one entry for each set.
+    files: Shared<Vec<Weak<File>>>,
+}
+type Shared<T> = BTreeMap<[u8; 32], T>;
+static CACHE: Mutex<Cache> = Mutex::new(Cache {
+    banks: BTreeMap::new(),
+    styles: BTreeMap::new(),
+    files: BTreeMap::new(),
+});
+/// The object of these contents that is in use, or a new one.
+fn shared<T>(
+    cache: &mut Shared<Weak<T>>,
+    hash: [u8; 32],
+    parse: impl FnOnce() -> Result<T>,
+) -> Result<Arc<T>> {
+    if let Some(known) = cache.get(&hash).and_then(Weak::upgrade) {
+        return Ok(known);
+    }
+    let new = Arc::new(parse()?);
+    cache.retain(|_, known| known.strong_count() != 0);
+    cache.insert(hash, Arc::downgrade(&new));
+    Ok(new)
+}
+impl Cache {
+    fn file(&mut self, hash: [u8; 32], file: File) -> Arc<File> {
+        let known = self.files.get(&hash).into_iter().flatten();
+        if let Some(known) = known
+            .filter_map(Weak::upgrade)
+            .find(|known| known.resources.same(&file.resources))
+        {
+            return known;
+        }
+        self.files.retain(|_, known| {
+            known.retain(|k| k.strong_count() != 0);
+            !known.is_empty()
+        });
+        let file = Arc::new(file);
+        let same_bytes = self.files.entry(hash).or_default();
+        same_bytes.push(Arc::downgrade(&file));
+        file
+    }
 }
 enum Data {
     Performance {
@@ -147,17 +225,30 @@ struct Object {
     persist: u32,
     data: Data,
 }
-type Objects = BTreeMap<u32, Object>;
-static OBJECTS: Mutex<Objects> = Mutex::new(BTreeMap::new());
-
-// All faces share the controlling IUnknown and one reference count.
-fn face(methods: &'static [Import], owner: u32) -> u32 {
-    let p = com_new(methods, 4);
-    mem().wr32(p + 4, if owner == 0 { p } else { owner });
-    p
+struct Objects {
+    all: BTreeMap<u32, Object>,
+    /// IDirectMusicObject and IPersistStream of a file: the file.
+    faces: BTreeMap<u32, u32>,
+    /// Notifications the guest has not freed: their states.
+    messages: BTreeMap<u32, u32>,
 }
-fn owner(p: u32) -> u32 {
-    mem().rd32(p + 4)
+static OBJECTS: Mutex<Objects> = Mutex::new(Objects {
+    all: BTreeMap::new(),
+    faces: BTreeMap::new(),
+    messages: BTreeMap::new(),
+});
+impl Objects {
+    /// The object behind any of its interfaces. All of them share the
+    /// controlling IUnknown and one reference count.
+    fn owner(&self, p: u32) -> u32 {
+        self.faces.get(&p).copied().unwrap_or(p)
+    }
+    fn data(&self, p: u32) -> Option<&Data> {
+        self.all.get(&p).map(|o| &o.data)
+    }
+    fn data_mut(&mut self, p: u32) -> Option<&mut Data> {
+        self.all.get_mut(&p).map(|o| &mut o.data)
+    }
 }
 fn new(objects: &mut Objects, data: Data) -> u32 {
     let (iid, methods) = match &data {
@@ -174,13 +265,15 @@ fn new(objects: &mut Objects, data: Data) -> u32 {
         Data::State(_) => (IID_STATE, STATE),
         _ => (IID_SEG, SEGMENT),
     };
-    let p = face(methods, 0);
+    let p = com_new(methods, 0);
     let (object, persist) = if matches!(data, Data::File { .. }) {
-        (face(OBJECT, p), face(STREAM, p))
+        let faces = (com_new(OBJECT, 0), com_new(STREAM, 0));
+        objects.faces.extend([(faces.0, p), (faces.1, p)]);
+        faces
     } else {
         (0, 0)
     };
-    objects.insert(
+    objects.all.insert(
         p,
         Object {
             refs: 1,
@@ -193,7 +286,9 @@ fn new(objects: &mut Objects, data: Data) -> u32 {
     p
 }
 fn interface(objects: &Objects, p: u32, id: Guid) -> u32 {
-    let o = &objects[&p];
+    let Some(o) = objects.all.get(&p) else {
+        return 0;
+    };
     match id {
         UNKNOWN => p,
         IID_OBJECT => o.object,
@@ -212,6 +307,9 @@ pub(super) fn create(class: Guid, iid: u32, out: u32) -> Option<u32> {
         },
         _ => return None,
     };
+    if iid == 0 || out == 0 {
+        return Some(POINTER);
+    }
     let mut objects = lock(&OBJECTS);
     let p = new(&mut objects, data);
     let q = interface(&objects, p, read_guid(iid));
@@ -223,8 +321,15 @@ pub(super) fn create(class: Guid, iid: u32, out: u32) -> Option<u32> {
     Some(0)
 }
 fn query(c: &mut Cpu) -> u32 {
+    if !given(c, &[1, 2]) {
+        return POINTER;
+    }
     let mut objects = lock(&OBJECTS);
-    let p = owner(arg(c, 0));
+    let p = objects.owner(arg(c, 0));
+    if !objects.all.contains_key(&p) {
+        mem().wr32(arg(c, 2), 0);
+        return INVALID;
+    }
     let q = interface(&objects, p, read_guid(arg(c, 1)));
     mem().wr32(arg(c, 2), q);
     if q == 0 {
@@ -234,27 +339,41 @@ fn query(c: &mut Cpu) -> u32 {
     0
 }
 fn retain(objects: &mut Objects, p: u32) -> u32 {
-    let o = objects.get_mut(&p).unwrap();
-    o.refs += 1;
-    o.refs
+    objects.all.get_mut(&p).map_or(0, |o| {
+        o.refs += 1;
+        o.refs
+    })
 }
 fn release(objects: &mut Objects, p: u32) -> u32 {
-    let Some(o) = objects.get_mut(&p) else {
+    let Some(o) = objects.all.get_mut(&p) else {
         return 0;
     };
-    o.refs -= 1;
-    if o.refs != 0 {
+    if o.refs > 1 {
+        o.refs -= 1;
         return o.refs;
     }
-    let o = objects.remove(&p).unwrap();
+    let Some(o) = objects.all.remove(&p) else {
+        return 0;
+    };
     match o.data {
         Data::Performance { music, port } => shutdown(objects, p, music, port),
         Data::File { bands, .. } => {
             for b in bands {
                 release(objects, b);
             }
-            free(o.object);
-            free(o.persist);
+            for face in [o.object, o.persist] {
+                objects.faces.remove(&face);
+                free(face);
+            }
+        }
+        // Released by the guest itself: its style must not do it again, the
+        // address may belong to another object by then.
+        Data::Band(_) => {
+            for o in objects.all.values_mut() {
+                if let Data::File { bands, .. } = &mut o.data {
+                    bands.retain(|&b| b != p);
+                }
+            }
         }
         Data::State(segment) => {
             release(objects, segment);
@@ -265,10 +384,14 @@ fn release(objects: &mut Objects, p: u32) -> u32 {
     0
 }
 fn add_ref(c: &mut Cpu) -> u32 {
-    retain(&mut lock(&OBJECTS), owner(arg(c, 0)))
+    let mut objects = lock(&OBJECTS);
+    let p = objects.owner(arg(c, 0));
+    retain(&mut objects, p)
 }
 fn release_face(c: &mut Cpu) -> u32 {
-    release(&mut lock(&OBJECTS), owner(arg(c, 0)))
+    let mut objects = lock(&OBJECTS);
+    let p = objects.owner(arg(c, 0));
+    release(&mut objects, p)
 }
 
 // Scratch space belongs to one call, including when the engine re-enters
@@ -306,15 +429,18 @@ fn describe(p: u32, class: Guid, id: Option<Guid>, name: &str, file: Option<&str
 }
 fn descriptor(c: &mut Cpu) -> u32 {
     let p = arg(c, 1);
+    if p == 0 {
+        return POINTER;
+    }
     if mem().rd32(p) < DESC {
         return INVALID;
     }
     let objects = lock(&OBJECTS);
-    let Data::File {
+    let Some(Data::File {
         class,
         file: Some(file),
         ..
-    } = &objects[&owner(arg(c, 0))].data
+    }) = objects.data(objects.owner(arg(c, 0)))
     else {
         return FAIL;
     };
@@ -348,6 +474,7 @@ fn read_form(c: &mut Cpu, stream: u32, call: Call) -> Result<Vec<u8>> {
                 return Err(Error::other("invalid music RIFF header"));
             }
             size = 8 + len as usize;
+            data.reserve_exact(len as usize);
         }
         if data.len() == size {
             return Ok(data);
@@ -393,21 +520,26 @@ fn resolve(
         return None;
     }
     let mut objects = lock(&OBJECTS);
-    let p = owner(q);
-    let file = match &objects.get(&p)?.data {
-        Data::File { file, .. } => file.clone(),
+    let p = objects.owner(q);
+    let file = match objects.data(p) {
+        Some(Data::File { file, .. }) => file.clone(),
         _ => None,
     };
     release(&mut objects, p);
     file
 }
-fn parse(c: &mut Cpu, class: Guid, stream: u32, call: Call) -> Result<File> {
+fn parse(c: &mut Cpu, class: Guid, stream: u32, call: Call) -> Result<Arc<File>> {
     let data = read_form(c, stream, call)?;
+    let hash: [u8; 32] = Sha256::digest(&data).into();
     let (guid, name) = dm::descriptor(&data)?;
     let mut resources = Resources::default();
     let mut asset = match class {
-        CLS_BANK => Asset::Bank(Arc::new(Bank::parse(&data)?)),
-        CLS_STYLE => Asset::Style(Arc::new(Style::parse(&data)?)),
+        CLS_BANK => Asset::Bank(shared(&mut lock(&CACHE).banks, hash, || {
+            Bank::parse(&data)
+        })?),
+        CLS_STYLE => Asset::Style(shared(&mut lock(&CACHE).styles, hash, || {
+            Style::parse(&data)
+        })?),
         _ => Asset::Segment(Segment::parse(&data)?),
     };
     let mut loader_ptr = None;
@@ -423,7 +555,8 @@ fn parse(c: &mut Cpu, class: Guid, stream: u32, call: Call) -> Result<File> {
                 }
             }
             // The General MIDI collection is optional.
-            Arc::new(Bank::default())
+            static NONE: LazyLock<Arc<Bank>> = LazyLock::new(Arc::default);
+            NONE.clone()
         });
     };
     match &mut asset {
@@ -448,27 +581,36 @@ fn parse(c: &mut Cpu, class: Guid, stream: u32, call: Call) -> Result<File> {
     if let Some(ptr) = loader_ptr.filter(|&p| p != 0) {
         call(c, 8, &[ptr]);
     }
-    Ok(File {
+    let file = File {
         guid,
         name,
         asset,
         resources,
-    })
+    };
+    Ok(lock(&CACHE).file(hash, file))
 }
 fn load_stream(c: &mut Cpu, call: Call) -> u32 {
-    let p = owner(arg(c, 0));
-    let Data::File { class, .. } = lock(&OBJECTS)[&p].data else {
-        return FAIL;
+    if arg(c, 1) == 0 {
+        return POINTER;
+    }
+    let (p, class) = {
+        let objects = lock(&OBJECTS);
+        let p = objects.owner(arg(c, 0));
+        match objects.data(p) {
+            Some(Data::File { class, .. }) => (p, *class),
+            _ => return INVALID,
+        }
     };
     let file = match parse(c, class, arg(c, 1), call) {
-        Ok(f) => Arc::new(f),
+        Ok(f) => f,
         Err(e) => {
             log!("warn: DirectMusic load: {e}");
             return FAIL;
         }
     };
     let mut objects = lock(&OBJECTS);
-    let Data::File { file: slot, .. } = &mut objects.get_mut(&p).unwrap().data else {
+    // The guest may have released the object while its stream was read.
+    let Some(Data::File { file: slot, .. }) = objects.data_mut(p) else {
         return FAIL;
     };
     *slot = Some(file);
@@ -479,10 +621,13 @@ fn load(c: &mut Cpu) -> u32 {
 }
 
 fn style_item(c: &mut Cpu, motif: bool) -> u32 {
+    if !given(c, &[1, 2]) {
+        return POINTER;
+    }
     let (p, name, out) = (arg(c, 0), wide_str(arg(c, 1)), arg(c, 2));
     mem().wr32(out, 0);
     let mut objects = lock(&OBJECTS);
-    let Data::File { file: Some(f), .. } = &objects[&p].data else {
+    let Some(Data::File { file: Some(f), .. }) = objects.data(p) else {
         return FAIL;
     };
     let f = f.clone();
@@ -503,7 +648,7 @@ fn style_item(c: &mut Cpu, motif: bool) -> u32 {
         };
         let q = new(&mut objects, Data::Band(d));
         // LithTech borrows these until the style goes away.
-        if let Data::File { bands, .. } = &mut objects.get_mut(&p).unwrap().data {
+        if let Some(Data::File { bands, .. }) = objects.data_mut(p) {
             bands.push(q);
         }
         q
@@ -518,15 +663,21 @@ fn get_motif(c: &mut Cpu) -> u32 {
     style_item(c, true)
 }
 fn create_segment(c: &mut Cpu) -> u32 {
+    if !given(c, &[1]) {
+        return POINTER;
+    }
     let mut objects = lock(&OBJECTS);
-    let Data::Band(b) = &objects[&arg(c, 0)].data else {
-        return FAIL;
+    let Some(Data::Band(b)) = objects.data(arg(c, 0)) else {
+        return INVALID;
     };
     let data = Data::BandSegment(b.clone());
     mem().wr32(arg(c, 1), new(&mut objects, data));
     0
 }
 fn set_param(c: &mut Cpu) -> u32 {
+    if !given(c, &[1]) {
+        return POINTER;
+    }
     if read_guid(arg(c, 1)) == DOWNLOAD {
         0
     } else {
@@ -534,8 +685,12 @@ fn set_param(c: &mut Cpu) -> u32 {
     }
 }
 fn get_segment(c: &mut Cpu) -> u32 {
-    let Data::State(p) = lock(&OBJECTS)[&arg(c, 0)].data else {
-        return FAIL;
+    if !given(c, &[1]) {
+        return POINTER;
+    }
+    let objects = lock(&OBJECTS);
+    let Some(&Data::State(p)) = objects.data(arg(c, 0)) else {
+        return INVALID;
     };
     // The engine borrows this pointer from the state.
     mem().wr32(arg(c, 1), p);
@@ -616,8 +771,16 @@ fn init(c: &mut Cpu) -> u32 {
     let p = arg(c, 0);
     let rate = dsound::output_rate();
     let mut objects = lock(&OBJECTS);
+    if !matches!(objects.data(p), Some(Data::Performance { .. })) {
+        return INVALID;
+    }
+    if lock(&PLAYERS).contains_key(&p) {
+        return ALREADY_INITED;
+    }
     let music = new(&mut objects, Data::Music);
-    objects.get_mut(&p).unwrap().data = Data::Performance { music, port: 0 };
+    if let Some(data) = objects.data_mut(p) {
+        *data = Data::Performance { music, port: 0 };
+    }
     if arg(c, 1) != 0 {
         mem().wr32(arg(c, 1), music);
     }
@@ -637,6 +800,9 @@ fn init(c: &mut Cpu) -> u32 {
     0
 }
 fn create_port(c: &mut Cpu) -> u32 {
+    if !given(c, &[3]) {
+        return POINTER;
+    }
     let params = arg(c, 2);
     let valid = if params != 0 && mem().rd32(params) >= 0x20 {
         mem().rd32(params + 4)
@@ -668,8 +834,8 @@ fn create_port(c: &mut Cpu) -> u32 {
 fn activate(c: &mut Cpu) -> u32 {
     let port = arg(c, 0);
     let mut objects = lock(&OBJECTS);
-    let Data::Port { active, .. } = &mut objects.get_mut(&port).unwrap().data else {
-        return FAIL;
+    let Some(Data::Port { active, .. }) = objects.data_mut(port) else {
+        return INVALID;
     };
     *active = arg(c, 1) != 0;
     for player in lock(&PLAYERS).values_mut().filter(|p| p.port == port) {
@@ -678,8 +844,12 @@ fn activate(c: &mut Cpu) -> u32 {
     0
 }
 fn assign(c: &mut Cpu) -> u32 {
-    let Data::Port { groups, .. } = lock(&OBJECTS)[&arg(c, 2)].data else {
-        return FAIL;
+    let objects = lock(&OBJECTS);
+    if !matches!(objects.data(arg(c, 0)), Some(Data::Performance { .. })) {
+        return INVALID;
+    }
+    let Some(&Data::Port { groups, .. }) = objects.data(arg(c, 2)) else {
+        return INVALID;
     };
     if (1..=groups).contains(&arg(c, 3)) && arg(c, 1) < groups {
         0
@@ -691,12 +861,16 @@ fn change_port(c: &mut Cpu, add: bool) -> u32 {
     let (p, port) = (arg(c, 0), arg(c, 1));
     let rate = dsound::output_rate();
     let mut objects = lock(&OBJECTS);
-    let Data::Port { voices, active, .. } = objects[&port].data else {
+    let Some(&Data::Port { voices, active, .. }) = objects.data(port) else {
         return INVALID;
     };
-    let Data::Performance { port: old, .. } = &mut objects.get_mut(&p).unwrap().data else {
-        return FAIL;
+    let Some(Data::Performance { port: old, .. }) = objects.data_mut(p) else {
+        return INVALID;
     };
+    // Before the port is noted: nothing would release it again.
+    if !lock(&PLAYERS).contains_key(&p) {
+        return NOT_INIT;
+    }
     if !add && *old != port {
         return INVALID;
     }
@@ -706,7 +880,7 @@ fn change_port(c: &mut Cpu, add: bool) -> u32 {
     let states = {
         let mut players = lock(&PLAYERS);
         let Some(player) = players.get_mut(&p) else {
-            return FAIL;
+            return NOT_INIT;
         };
         player.port = next;
         player.active = add && active;
@@ -739,22 +913,25 @@ fn shutdown(objects: &mut Objects, p: u32, music: u32, port: u32) {
 fn close(c: &mut Cpu) -> u32 {
     let p = arg(c, 0);
     let mut objects = lock(&OBJECTS);
-    let Data::Performance { music, port } = objects[&p].data else {
-        return FAIL;
+    let Some(Data::Performance { music, port }) = objects.data_mut(p) else {
+        return INVALID;
     };
+    let (music, port) = (std::mem::take(music), std::mem::take(port));
     shutdown(&mut objects, p, music, port);
-    objects.get_mut(&p).unwrap().data = Data::Performance { music: 0, port: 0 };
-    log!("DirectMusic closed, {} objects remaining", objects.len());
+    log!(
+        "DirectMusic closed, {} objects remaining",
+        objects.all.len()
+    );
     0
 }
 fn download(c: &mut Cpu, apply: bool) -> u32 {
     let objects = lock(&OBJECTS);
-    let Data::Band(b) = &objects[&arg(c, 0)].data else {
-        return FAIL;
+    let Some(Data::Band(b)) = objects.data(arg(c, 0)) else {
+        return INVALID;
     };
     let mut players = lock(&PLAYERS);
     let Some(player) = players.get_mut(&arg(c, 1)) else {
-        return FAIL;
+        return without_player(&objects, arg(c, 1));
     };
     if apply {
         player.engine.download(b)
@@ -770,45 +947,49 @@ fn band_unload(c: &mut Cpu) -> u32 {
     download(c, false)
 }
 fn set_global(c: &mut Cpu) -> u32 {
+    if !given(c, &[1, 2]) {
+        return POINTER;
+    }
     if read_guid(arg(c, 1)) != MASTER || arg(c, 3) != 4 {
         return NOT_IMPL;
     }
     let volume = mem().rd32(arg(c, 2)) as i32;
+    let objects = lock(&OBJECTS);
     let mut players = lock(&PLAYERS);
     let Some(player) = players.get_mut(&arg(c, 0)) else {
-        return FAIL;
+        return without_player(&objects, arg(c, 0));
     };
     player.volume = volume;
     player.engine.set_master_volume(volume);
     0
 }
 fn prepare(objects: &Objects, segment: u32) -> Result<Arc<dm::Score>> {
-    static RNG: std::sync::LazyLock<Mutex<Choices>> =
-        std::sync::LazyLock::new(|| Mutex::new(Choices::new(1)));
+    static RNG: LazyLock<Mutex<Choices>> = LazyLock::new(|| Mutex::new(Choices::new(1)));
     let id = segment as u64;
-    match &objects[&segment].data {
-        Data::File { file: Some(f), .. } => {
+    match objects.data(segment) {
+        Some(Data::File { file: Some(f), .. }) => {
             if let Asset::Segment(s) = &f.asset {
                 return s.prepare(id, &mut &f.resources, &mut lock(&RNG));
             }
         }
-        Data::Motif(f, name) => {
+        Some(Data::Motif(f, name)) => {
             if let Asset::Style(s) = &f.asset {
                 if let Some(m) = s.motif(name) {
                     return m.prepare(id, &mut &f.resources, &mut lock(&RNG));
                 }
             }
         }
-        Data::BandSegment(b) => return Ok(b.segment(id)),
+        Some(Data::BandSegment(b)) => return Ok(b.segment(id)),
         _ => {}
     }
     Err(Error::other("expected loaded segment"))
 }
 fn label(objects: &Objects, segment: u32) -> &str {
-    match &objects[&segment].data {
-        Data::File { file: Some(f), .. } => &f.name,
-        Data::Motif(_, name) => name,
-        _ => "band",
+    match objects.data(segment) {
+        Some(Data::File { file: Some(f), .. }) => &f.name,
+        Some(Data::Motif(_, name)) => name,
+        Some(Data::BandSegment(_)) => "band",
+        _ => "unknown",
     }
 }
 fn play(c: &mut Cpu) -> u32 {
@@ -817,6 +998,15 @@ fn play(c: &mut Cpu) -> u32 {
         mem().wr32(out, 0);
     }
     let mut objects = lock(&OBJECTS);
+    if segment == 0 {
+        return POINTER;
+    }
+    if !objects.all.contains_key(&segment) {
+        return INVALID;
+    }
+    if !lock(&PLAYERS).contains_key(&p) {
+        return without_player(&objects, p);
+    }
     let score = match prepare(&objects, segment) {
         Ok(s) => s,
         Err(e) => {
@@ -833,7 +1023,7 @@ fn play(c: &mut Cpu) -> u32 {
         let mut players = lock(&PLAYERS);
         let Some(player) = players.get_mut(&p) else {
             release(&mut objects, state);
-            return FAIL;
+            return NOT_INIT;
         };
         let id = player.engine.play(score.clone(), flags);
         player.states.insert(
@@ -857,13 +1047,32 @@ fn play(c: &mut Cpu) -> u32 {
     retire(&mut objects, retired);
     0
 }
+/// Why a performance has no player.
+fn without_player(objects: &Objects, p: u32) -> u32 {
+    match objects.data(p) {
+        Some(Data::Performance { .. }) => NOT_INIT,
+        _ => INVALID,
+    }
+}
+/// A segment and a state to stop or ask for. Both may be null.
+fn target(objects: &Objects, segment: u32, state: u32) -> bool {
+    let segment = segment == 0
+        || matches!(
+            objects.data(segment),
+            Some(Data::File { .. } | Data::Motif(..) | Data::BandSegment(_))
+        );
+    segment && (state == 0 || matches!(objects.data(state), Some(Data::State(_))))
+}
 fn stop(c: &mut Cpu) -> u32 {
     let mut objects = lock(&OBJECTS);
     let retired = {
         let mut players = lock(&PLAYERS);
         let Some(player) = players.get_mut(&arg(c, 0)) else {
-            return FAIL;
+            return without_player(&objects, arg(c, 0));
         };
+        if !target(&objects, arg(c, 1), arg(c, 2)) {
+            return INVALID;
+        }
         player
             .engine
             .stop(player.which(arg(c, 1), arg(c, 2)), arg(c, 4));
@@ -874,27 +1083,36 @@ fn stop(c: &mut Cpu) -> u32 {
     0
 }
 fn is_playing(c: &mut Cpu) -> u32 {
+    let objects = lock(&OBJECTS);
     let players = lock(&PLAYERS);
     let Some(player) = players.get(&arg(c, 0)) else {
-        return 1;
+        return without_player(&objects, arg(c, 0));
     };
+    if !target(&objects, arg(c, 1), arg(c, 2)) {
+        return INVALID;
+    }
     u32::from(!player.engine.is_playing(player.which(arg(c, 1), arg(c, 2))))
 }
 fn notify(c: &mut Cpu) -> u32 {
+    if !given(c, &[1]) {
+        return POINTER;
+    }
     if read_guid(arg(c, 1)) != NOTIFICATION {
         return NOT_IMPL;
     }
+    let objects = lock(&OBJECTS);
     let mut players = lock(&PLAYERS);
     let Some(player) = players.get_mut(&arg(c, 0)) else {
-        return FAIL;
+        return without_player(&objects, arg(c, 0));
     };
     player.notify = true;
     0
 }
 fn handle(c: &mut Cpu) -> u32 {
+    let objects = lock(&OBJECTS);
     let mut players = lock(&PLAYERS);
     let Some(player) = players.get_mut(&arg(c, 0)) else {
-        return FAIL;
+        return without_player(&objects, arg(c, 0));
     };
     player.event = arg(c, 1);
     if player.event != 0 && !player.messages.is_empty() {
@@ -904,17 +1122,24 @@ fn handle(c: &mut Cpu) -> u32 {
 }
 fn notification(c: &mut Cpu) -> u32 {
     let out = arg(c, 1);
+    if out == 0 {
+        return POINTER;
+    }
     mem().wr32(out, 0);
     let mut objects = lock(&OBJECTS);
     let (n, state, retired) = {
         let mut players = lock(&PLAYERS);
         let Some(player) = players.get_mut(&arg(c, 0)) else {
-            return 1;
+            return without_player(&objects, arg(c, 0));
         };
         let Some(n) = player.messages.pop_front() else {
             return 1;
         };
-        (n, player.states[&n.instance].state, player.reap())
+        // `reap` keeps the state as long as a message waits.
+        let Some(state) = player.states.get(&n.instance).map(|s| s.state) else {
+            return 1;
+        };
+        (n, state, player.reap())
     };
     let msg = alloc(0x58);
     if msg == 0 {
@@ -923,6 +1148,7 @@ fn notification(c: &mut Cpu) -> u32 {
     }
     retain(&mut objects, state);
     retire(&mut objects, retired);
+    objects.messages.insert(msg, state);
     mem().wr32(msg, 0x58);
     mem().wr32(msg + 0x34, state);
     put_guid(msg + 0x38, NOTIFICATION);
@@ -940,7 +1166,14 @@ fn notification(c: &mut Cpu) -> u32 {
 }
 fn free_msg(c: &mut Cpu) -> u32 {
     let msg = arg(c, 1);
-    release(&mut lock(&OBJECTS), mem().rd32(msg + 0x34));
+    if msg == 0 {
+        return POINTER;
+    }
+    let mut objects = lock(&OBJECTS);
+    let Some(state) = objects.messages.remove(&msg) else {
+        return CANNOT_FREE;
+    };
+    release(&mut objects, state);
     free(msg);
     0
 }
@@ -1045,18 +1278,25 @@ mod tests {
         assert_eq!(invoke(c, release_face, &[obj]), 1);
         mem().rd32(p + 16)
     }
+    thread_local!(static OTHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
     fn fake(c: &mut Cpu, offset: u32, a: &[u32]) -> u32 {
+        // No lock is held over a call into the guest.
+        assert!(OBJECTS.try_lock().is_ok() && PLAYERS.try_lock().is_ok());
+        assert!(CACHE.try_lock().is_ok());
         match (a[0], offset) {
             (_, 0) => {
                 assert_eq!(read_guid(a[1]), GET_LOADER);
                 mem().wr32(a[2], 1);
             }
-            (1, 12) => mem().wr32(a[1], 2),
-            (2, 12) => {
+            // The game's loader and a second one with other files.
+            (1, 12) => mem().wr32(a[1], if OTHER.get() { 3 } else { 2 }),
+            (2 | 3, 12) => {
                 let desc = a[1];
                 assert_eq!(mem().rd32(desc), DESC);
                 assert_eq!(mem().rd32(desc + 4), 0x12);
                 let bytes = match wide_str(desc + 0x138).as_str() {
+                    // The same name, other contents.
+                    "bank" if a[0] == 3 => bank(4, true),
                     "bank" => bank(8, false),
                     "style" => style_file(),
                     _ => panic!(),
@@ -1064,7 +1304,7 @@ mod tests {
                 let q = file(c, read_guid(desc + 0x18), read_guid(a[2]), bytes);
                 mem().wr32(a[3], q);
             }
-            (1 | 2, 8) => {}
+            (1..=3, 8) => {}
             (p, 12) => {
                 let at = mem().rd32(p);
                 let n = a[2].min(31);
@@ -1080,6 +1320,7 @@ mod tests {
 
     #[test]
     fn nested_load_and_player_lifetimes() {
+        let _alone = lock(&dsound::MIX_TEST);
         crate::platform::reserve_memory();
         let mut c = Cpu::new(mem());
         let tmp = Scratch::new(128).unwrap();
@@ -1087,7 +1328,7 @@ mod tests {
         let param = out + 16;
         let seg = file(&mut c, CLS_SEG, IID_SEG, segment());
         let style = file(&mut c, CLS_STYLE, IID_STYLE, style_file());
-        assert_eq!(lock(&OBJECTS).len(), 2);
+        assert_eq!(lock(&OBJECTS).all.len(), 2);
         put_wide(param, "missing", 32);
         for f in [get_band, get_motif] {
             mem().wr32(out, 123);
@@ -1117,7 +1358,7 @@ mod tests {
             assert_eq!(invoke(&mut c, release_face, &[port]), 1);
             if voices == 64 {
                 assert_eq!(invoke(&mut c, remove_port, &[perf, port]), 0);
-                assert!(!lock(&OBJECTS).contains_key(&port));
+                assert!(!lock(&OBJECTS).all.contains_key(&port));
             }
         }
         assert_eq!(invoke(&mut c, play, &[perf, seg, 0, 0, 0, out]), 0);
@@ -1137,12 +1378,410 @@ mod tests {
             assert_eq!(invoke(&mut c, free_msg, &[perf, msg]), 0);
         }
         assert_eq!(invoke(&mut c, notification, &[perf, out]), 1);
-        assert!(!lock(&OBJECTS).contains_key(&state));
+        assert!(!lock(&OBJECTS).all.contains_key(&state));
         assert_eq!(invoke(&mut c, play, &[perf, seg, 0, 0, 0, 0]), 0);
         assert_eq!(invoke(&mut c, release_face, &[seg]), 1);
         assert_eq!(invoke(&mut c, close, &[perf]), 0);
         assert_eq!(invoke(&mut c, release_face, &[perf]), 0);
         assert!(lock(&PLAYERS).is_empty());
-        assert!(lock(&OBJECTS).is_empty());
+        nothing_left();
+    }
+    fn nothing_left() {
+        let objects = lock(&OBJECTS);
+        assert!(objects.all.is_empty() && objects.faces.is_empty());
+        assert!(objects.messages.is_empty());
+    }
+
+    /// A performance with an active port of 48 voices and notifications.
+    fn performance(c: &mut Cpu, out: u32) -> (u32, u32, u32) {
+        let param = out + 16;
+        put_guid(param, IID_PERF);
+        assert_eq!(create(CLS_PERF, param, out), Some(0));
+        let perf = mem().rd32(out);
+        assert_eq!(invoke(c, init, &[perf, out, 0, 0]), 0);
+        let music = mem().rd32(out);
+        assert_eq!(invoke(c, create_port, &[music, 0, 0, out, 0]), 0);
+        let port = mem().rd32(out);
+        assert_eq!(invoke(c, activate, &[port, 1]), 0);
+        assert_eq!(invoke(c, add_port, &[perf, port]), 0);
+        put_guid(param, NOTIFICATION);
+        assert_eq!(invoke(c, notify, &[perf, param]), 0);
+        (perf, music, port)
+    }
+
+    #[test]
+    fn unknown_null_and_released_objects_answer_an_error() {
+        let _alone = lock(&dsound::MIX_TEST);
+        crate::platform::reserve_memory();
+        let mut c = Cpu::new(mem());
+        let tmp = Scratch::new(DESC + 256).unwrap();
+        let (out, guids, name, desc) = (tmp.0, tmp.0 + 64, tmp.0 + 128, tmp.0 + 256);
+        mem().wr32(desc, DESC);
+        put_guid(guids, MASTER);
+        put_guid(guids + 16, NOTIFICATION);
+        put_guid(guids + 32, UNKNOWN);
+        put_wide(name, "none", 32);
+        let seg = file(&mut c, CLS_SEG, IID_SEG, segment());
+        let (perf, music, port) = performance(&mut c, out);
+        put_guid(guids, MASTER);
+        put_guid(guids + 16, NOTIFICATION);
+        let gone = file(&mut c, CLS_STYLE, IID_STYLE, style_file());
+        let gone_face = lock(&OBJECTS).all[&gone].object;
+        assert_eq!(invoke(&mut c, release_face, &[gone]), 0);
+
+        type Method = fn(&mut Cpu) -> u32;
+        // Each call is right but for the argument that is replaced: 99.
+        let calls: &[(&str, Method, &[u32])] = &[
+            ("QueryInterface", query, &[99, guids + 32, out]),
+            ("GetDescriptor", descriptor, &[99, desc]),
+            ("Load", load, &[99, desc]),
+            ("GetBand", get_band, &[99, name, out]),
+            ("GetMotif", get_motif, &[99, name, out]),
+            ("CreateSegment", create_segment, &[99, out]),
+            ("GetSegment", get_segment, &[99, out]),
+            ("Init", init, &[99, out, 0, 0]),
+            ("Activate", activate, &[99, 1]),
+            ("AssignPChannelBlock", assign, &[99, 0, port, 1]),
+            ("AssignPChannelBlock", assign, &[perf, 0, 99, 1]),
+            ("AddPort", add_port, &[99, port]),
+            ("AddPort", add_port, &[perf, 99]),
+            ("RemovePort", remove_port, &[99, port]),
+            ("RemovePort", remove_port, &[perf, 99]),
+            ("CloseDown", close, &[99]),
+            ("Download", band_download, &[99, perf]),
+            ("Unload", band_unload, &[99, perf]),
+            ("SetGlobalParam", set_global, &[99, guids, out, 4]),
+            ("PlaySegment", play, &[99, seg, 0, 0, 0, out]),
+            ("PlaySegment", play, &[perf, 99, 0, 0, 0, out]),
+            ("Stop", stop, &[99, 0, 0, 0, 0]),
+            ("IsPlaying", is_playing, &[99, 0, 0]),
+            ("AddNotificationType", notify, &[99, guids + 16]),
+            ("SetNotificationHandle", handle, &[99, 0, 0, 0]),
+            ("GetNotificationPMsg", notification, &[99, out]),
+            ("FreePMsg", free_msg, &[perf, 99]),
+        ];
+        // Null, an address nobody reserved, released ones, and no object.
+        let bad = [0, 0x0000_0123, 0xffff_fff0, gone, gone_face, out];
+        let failed = |hr: u32| (hr as i32) < 0;
+        for &p in &bad {
+            for (name, f, args) in calls {
+                let args: Vec<_> = args.iter().map(|&a| if a == 99 { p } else { a }).collect();
+                let hr = invoke(&mut c, f, &args);
+                assert!(failed(hr), "{name} {args:x?}: {hr:#x}");
+            }
+            assert_eq!(invoke(&mut c, add_ref, &[p]), 0);
+            assert_eq!(invoke(&mut c, release_face, &[p]), 0);
+            // Null means all here.
+            if p != 0 {
+                assert_eq!(invoke(&mut c, stop, &[perf, p, 0, 0, 0]), INVALID);
+                assert_eq!(invoke(&mut c, stop, &[perf, 0, p, 0, 0]), INVALID);
+                assert_eq!(invoke(&mut c, is_playing, &[perf, p, 0]), INVALID);
+                assert_eq!(invoke(&mut c, is_playing, &[perf, 0, p]), INVALID);
+            }
+        }
+        // Objects of the wrong kind. `music` answers none of these methods.
+        for (name, f, args) in calls.iter().filter(|c| c.0 != "QueryInterface") {
+            let args: Vec<_> = args
+                .iter()
+                .map(|&a| if a == 99 { music } else { a })
+                .collect();
+            let hr = invoke(&mut c, f, &args);
+            assert!(failed(hr), "{name} {args:x?}: {hr:#x}");
+        }
+        // Null where a result or a parameter goes.
+        let nulls: &[(Method, &[u32])] = &[
+            (query, &[seg, 0, out]),
+            (query, &[seg, guids + 32, 0]),
+            (get_segment, &[seg, 0]),
+            (create_segment, &[seg, 0]),
+            (get_band, &[seg, 0, out]),
+            (get_motif, &[seg, name, 0]),
+            (create_port, &[music, 0, 0, 0, 0]),
+            (set_param, &[seg, 0]),
+            (set_global, &[perf, guids, 0, 4]),
+            (notify, &[perf, 0]),
+            (notification, &[perf, 0]),
+            (load, &[seg, 0]),
+            (descriptor, &[seg, 0]),
+        ];
+        for (i, (f, args)) in nulls.iter().enumerate() {
+            assert_eq!(invoke(&mut c, f, args), POINTER, "{i}");
+        }
+        assert_eq!(create(CLS_SEG, 0, out), Some(POINTER));
+        assert_eq!(create(CLS_SEG, guids, 0), Some(POINTER));
+
+        // The good ones still work, and closing twice is harmless.
+        assert_eq!(invoke(&mut c, init, &[perf, out, 0, 0]), ALREADY_INITED);
+        assert_eq!(invoke(&mut c, play, &[perf, seg, 0, 0, 0, 0]), 0);
+        assert_eq!(invoke(&mut c, is_playing, &[perf, seg, 0]), 0);
+        assert_eq!(invoke(&mut c, close, &[perf]), 0);
+        assert_eq!(invoke(&mut c, close, &[perf]), 0);
+        for (f, args) in [
+            (play as Method, &[perf, seg, 0, 0, 0, 0][..]),
+            (stop, &[perf, 0, 0, 0, 0]),
+            (is_playing, &[perf, 0, 0]),
+            (add_port, &[perf, port]),
+            (notification, &[perf, out]),
+        ] {
+            assert_eq!(invoke(&mut c, f, args), NOT_INIT);
+        }
+        for p in [port, seg, perf] {
+            assert_eq!(invoke(&mut c, release_face, &[p]), 0);
+        }
+        nothing_left();
+    }
+
+    #[test]
+    fn stale_messages_states_and_bands() {
+        let _alone = lock(&dsound::MIX_TEST);
+        crate::platform::reserve_memory();
+        let mut c = Cpu::new(mem());
+        let tmp = Scratch::new(128).unwrap();
+        let out = tmp.0;
+        let seg = file(&mut c, CLS_SEG, IID_SEG, segment());
+        let (perf, _, port) = performance(&mut c, out);
+        assert_eq!(invoke(&mut c, release_face, &[port]), 1);
+
+        // Queued starts report their abort, then their states go.
+        let mut states = vec![];
+        for _ in 0..3 {
+            assert_eq!(invoke(&mut c, play, &[perf, seg, 0x100, 0, 0, out]), 0);
+            states.push(mem().rd32(out));
+            assert_eq!(invoke(&mut c, release_face, &[states[states.len() - 1]]), 1);
+        }
+        assert_eq!(invoke(&mut c, stop, &[perf, 0, 0, 0, 0]), 0);
+        let mut aborted = vec![];
+        while invoke(&mut c, notification, &[perf, out]) == 0 {
+            let msg = mem().rd32(out);
+            if mem().rd32(msg + 0x48) == dm::Kind::Abort as u32 {
+                aborted.push(mem().rd32(msg + 0x34));
+            }
+            // What the guest writes into its message does not matter.
+            mem().wr32(msg + 0x34, seg);
+            assert_eq!(invoke(&mut c, free_msg, &[perf, msg]), 0);
+            assert_eq!(invoke(&mut c, free_msg, &[perf, msg]), CANNOT_FREE);
+        }
+        assert_eq!(aborted, states);
+        for s in states {
+            assert_eq!(invoke(&mut c, stop, &[perf, 0, s, 0, 0]), INVALID);
+            assert_eq!(invoke(&mut c, get_segment, &[s, out]), INVALID);
+        }
+
+        // A band the guest released itself is not released again.
+        let style = file(&mut c, CLS_STYLE, IID_STYLE, style_file());
+        let band = {
+            let objects = &mut *lock(&OBJECTS);
+            let p = new(objects, Data::Band(dm::tests::silent_band()));
+            if let Some(Data::File { bands, .. }) = objects.data_mut(style) {
+                bands.push(p);
+            }
+            p
+        };
+        assert_eq!(invoke(&mut c, band_download, &[band, perf]), 0);
+        assert_eq!(invoke(&mut c, release_face, &[band]), 0);
+        assert_eq!(invoke(&mut c, band_unload, &[band, perf]), INVALID);
+        let Some(Data::File { bands, .. }) = lock(&OBJECTS).all.remove(&style).map(|o| o.data)
+        else {
+            panic!()
+        };
+        assert!(bands.is_empty());
+        lock(&OBJECTS).faces.clear();
+
+        assert_eq!(invoke(&mut c, release_face, &[seg]), 0);
+        assert_eq!(invoke(&mut c, release_face, &[perf]), 0);
+        assert!(lock(&PLAYERS).is_empty());
+        nothing_left();
+    }
+
+    /// The parsed banks, styles and files in use.
+    fn in_use() -> (usize, usize, usize) {
+        fn count<'a, T: 'a>(known: impl Iterator<Item = &'a Weak<T>>) -> usize {
+            known.filter(|k| k.strong_count() != 0).count()
+        }
+        let cache = lock(&CACHE);
+        (
+            count(cache.banks.values()),
+            count(cache.styles.values()),
+            count(cache.files.values().flatten()),
+        )
+    }
+    fn of(p: u32) -> Arc<File> {
+        match lock(&OBJECTS).data(p) {
+            Some(Data::File { file: Some(f), .. }) => f.clone(),
+            _ => panic!(),
+        }
+    }
+    fn only<T>(known: &BTreeMap<Reference, Arc<T>>) -> &Arc<T> {
+        assert_eq!(known.len(), 1);
+        known.values().next().unwrap()
+    }
+    /// `segment()` with another tempo: other bytes, the same references.
+    fn second_segment() -> Vec<u8> {
+        let mut bytes = segment();
+        let at = bytes
+            .windows(8)
+            .position(|w| w == 120f64.to_le_bytes())
+            .unwrap();
+        bytes[at..at + 8].copy_from_slice(&90f64.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_collection_of_several_segments_is_held_once() {
+        let _alone = lock(&dsound::MIX_TEST);
+        crate::platform::reserve_memory();
+        let mut c = Cpu::new(mem());
+        assert_eq!(in_use(), (0, 0, 0));
+        let a = file(&mut c, CLS_SEG, IID_SEG, segment());
+        let b = file(&mut c, CLS_SEG, IID_SEG, second_segment());
+        let (x, y) = (of(a), of(b));
+        assert!(!Arc::ptr_eq(&x, &y));
+        assert!(Arc::ptr_eq(
+            only(&x.resources.banks),
+            only(&y.resources.banks)
+        ));
+        assert!(Arc::ptr_eq(
+            only(&x.resources.styles),
+            only(&y.resources.styles)
+        ));
+        assert_eq!(in_use(), (1, 1, 2));
+        drop((x, y));
+        // One of them goes, the other still has its collection.
+        assert_eq!(invoke(&mut c, release_face, &[a]), 0);
+        assert_eq!(in_use(), (1, 1, 1));
+        assert_eq!(invoke(&mut c, release_face, &[b]), 0);
+        assert_eq!(in_use(), (0, 0, 0));
+        nothing_left();
+    }
+
+    #[test]
+    fn loading_again_adds_nothing() {
+        let _alone = lock(&dsound::MIX_TEST);
+        crate::platform::reserve_memory();
+        let mut c = Cpu::new(mem());
+        let load = |c: &mut Cpu| {
+            [segment(), second_segment()].map(|bytes| file(c, CLS_SEG, IID_SEG, bytes))
+        };
+        // Load, release, load again.
+        for _ in 0..3 {
+            let segments = load(&mut c);
+            assert_eq!(in_use(), (1, 1, 2));
+            for p in segments {
+                assert_eq!(invoke(&mut c, release_face, &[p]), 0);
+            }
+            assert_eq!(in_use(), (0, 0, 0));
+            nothing_left();
+        }
+        // LithTech's loader keeps the objects of every level until the exit.
+        let mut kept = vec![];
+        for level in 1..=3 {
+            kept.extend(load(&mut c));
+            assert_eq!(lock(&OBJECTS).all.len(), 2 * level);
+            assert_eq!(in_use(), (1, 1, 2));
+        }
+        for p in kept {
+            assert_eq!(invoke(&mut c, release_face, &[p]), 0);
+        }
+        assert_eq!(in_use(), (0, 0, 0));
+        nothing_left();
+        // The cache forgets what is gone when it takes in something new.
+        let p = file(&mut c, CLS_BANK, IID_BANK, bank(4, false));
+        {
+            let cache = lock(&CACHE);
+            assert_eq!((cache.banks.len(), cache.files.len()), (1, 1));
+        }
+        assert_eq!(invoke(&mut c, release_face, &[p]), 0);
+    }
+
+    #[test]
+    fn same_name_with_other_contents_is_another_object() {
+        let _alone = lock(&dsound::MIX_TEST);
+        crate::platform::reserve_memory();
+        let mut c = Cpu::new(mem());
+        let a = file(&mut c, CLS_SEG, IID_SEG, segment());
+        OTHER.set(true);
+        let b = file(&mut c, CLS_SEG, IID_SEG, segment());
+        OTHER.set(false);
+        let again = file(&mut c, CLS_SEG, IID_SEG, segment());
+        let (x, y, z) = (of(a), of(b), of(again));
+        // The segments are the same byte for byte, what "bank" names is not.
+        assert!(!Arc::ptr_eq(&x, &y));
+        assert!(!Arc::ptr_eq(
+            only(&x.resources.banks),
+            only(&y.resources.banks)
+        ));
+        assert!(Arc::ptr_eq(&x, &z));
+        drop((x, y, z));
+        assert_eq!(in_use(), (2, 1, 2));
+        for p in [a, b, again] {
+            assert_eq!(invoke(&mut c, release_face, &[p]), 0);
+        }
+        assert_eq!(in_use(), (0, 0, 0));
+        nothing_left();
+    }
+
+    #[test]
+    fn references_outlive_a_cleared_loader_cache() {
+        let _alone = lock(&dsound::MIX_TEST);
+        crate::platform::reserve_memory();
+        let mut c = Cpu::new(mem());
+        let tmp = Scratch::new(128).unwrap();
+        let out = tmp.0;
+        // The loader's own references to the collection and the style.
+        let cached = [
+            file(&mut c, CLS_BANK, IID_BANK, bank(8, false)),
+            file(&mut c, CLS_STYLE, IID_STYLE, style_file()),
+        ];
+        let seg = file(&mut c, CLS_SEG, IID_SEG, segment());
+        assert_eq!(in_use(), (1, 1, 3));
+        // ClearCache releases them. The segment still has both.
+        for p in cached {
+            assert_eq!(invoke(&mut c, release_face, &[p]), 0);
+        }
+        assert_eq!(in_use(), (1, 1, 1));
+        let bank_in_use = only(&of(seg).resources.banks).clone();
+        let again = file(&mut c, CLS_BANK, IID_BANK, bank(8, false));
+        assert!(matches!(&of(again).asset, Asset::Bank(b) if Arc::ptr_eq(b, &bank_in_use)));
+        drop(bank_in_use);
+        assert_eq!(invoke(&mut c, release_face, &[again]), 0);
+
+        // Released while it plays: it is heard, then nothing is left.
+        let (perf, _, port) = performance(&mut c, out);
+        assert_eq!(invoke(&mut c, release_face, &[port]), 1);
+        assert_eq!(invoke(&mut c, play, &[perf, seg, 0, 0, 0, 0]), 0);
+        assert_eq!(invoke(&mut c, release_face, &[seg]), 1);
+        let mut pcm = vec![[0.; 2]; 44100];
+        mix(&mut pcm);
+        assert!(pcm.iter().flatten().any(|&v| v != 0.));
+        assert_eq!(invoke(&mut c, release_face, &[perf]), 0);
+        assert_eq!(in_use(), (0, 0, 0));
+        assert!(lock(&PLAYERS).is_empty());
+        nothing_left();
+    }
+
+    #[test]
+    fn object_released_while_its_stream_is_read() {
+        fn release_and_read(c: &mut Cpu, offset: u32, a: &[u32]) -> u32 {
+            let object = mem().rd32(a[0]);
+            if offset == 12 && object != 0 {
+                assert_eq!(invoke(c, release_face, &[object]), 0);
+                mem().wr32(a[0], 0);
+            }
+            fake(c, offset, &[a[0] + 4, a[1], a[2], a[3]])
+        }
+        let _alone = lock(&dsound::MIX_TEST);
+        crate::platform::reserve_memory();
+        let mut c = Cpu::new(mem());
+        let bytes = bank(4, false);
+        let tmp = Scratch::new(64 + bytes.len() as u32).unwrap();
+        let (guid, out, stream) = (tmp.0, tmp.0 + 16, tmp.0 + 32);
+        put_guid(guid, PERSIST);
+        assert_eq!(create(CLS_BANK, guid, out), Some(0));
+        let object = mem().rd32(out);
+        mem().wr32(stream, object);
+        mem().slice(stream + 8, bytes.len()).copy_from_slice(&bytes);
+        let load = |c: &mut Cpu| load_stream(c, release_and_read);
+        assert_eq!(invoke(&mut c, load, &[object, stream]), FAIL);
+        nothing_left();
     }
 }

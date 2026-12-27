@@ -30,10 +30,11 @@ pub struct Band {
 
 #[derive(Clone)]
 pub(super) struct Instrument {
-    pub patch: u32,
+    /// Without a patch the channel keeps the instrument it has.
+    pub patch: Option<u32>,
     pub pan: Option<u8>,
     pub volume: Option<u8>,
-    pub transpose: i16,
+    pub transpose: Option<i16>,
     file: Option<Reference>,
 }
 
@@ -53,6 +54,16 @@ impl Download {
     }
     pub(super) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+    // A muted channel gets neither patch nor volume.
+    fn route(self, mutes: &Mutes, at: i64) -> Self {
+        if mutes.is_empty() {
+            return self;
+        }
+        let routed = self
+            .entries()
+            .filter_map(|(&ch, entry)| Some((route(mutes, at, ch)?, entry.clone())));
+        Self(Arc::new(routed.collect()))
     }
 }
 impl Band {
@@ -75,14 +86,14 @@ impl Band {
             instruments.insert(
                 dword(b, 24)?,
                 Instrument {
-                    patch: dword(b, 0)?,
+                    patch: (flags & 1 != 0).then_some(dword(b, 0)?),
                     file: fields.find(b"DMRF").map(reference).transpose()?,
                     pan: (flags & 0x20 != 0).then_some(pan),
                     volume: (flags & 0x40 != 0).then_some(volume),
                     transpose: if flags & 0x80 != 0 {
-                        word(b, 34)? as i16
+                        Some(word(b, 34)? as i16)
                     } else {
-                        0
+                        (flags & 1 != 0).then_some(0) // a new patch resets it
                     },
                 },
             );
@@ -174,10 +185,29 @@ impl Chord {
     }
 }
 
+/// The channel changes of a mute track. None is a muted channel.
+type Mutes = BTreeMap<(u32, i64), Option<u32>>;
+
+fn route(mutes: &Mutes, at: i64, channel: u32) -> Option<u32> {
+    mutes
+        .range((channel, i64::MIN)..=(channel, at))
+        .next_back()
+        .map_or(Some(channel), |(_, &to)| to)
+}
+
 struct Part {
     length: i64,
     choices: Vec<u32>,
-    rows: Vec<(i64, u32, Row)>,
+    /// The keys the part's chord notes stay within.
+    keys: (u8, u8),
+    rows: Vec<Timed>,
+}
+struct Timed {
+    /// Chords, mutes and ends go by the grid. Only the sound is offset.
+    grid: i64,
+    offset: i64,
+    variations: u32,
+    row: Row,
 }
 enum Row {
     Note {
@@ -200,19 +230,34 @@ fn curve(r: &[u8], duration: u32, reset: u32) -> Result<Option<Curve>> {
         return Err(Error::other("unsupported curve shape"));
     }
     Ok(Some(Curve {
-        duration,
+        // Some are negative. Those jump to their end value.
+        duration: (duration as i32).max(0) as u32,
         cc,
         shape: r[25],
-        from: word(r, 18)? as f32,
-        to: word(r, 20)? as f32,
+        from: word(r, 18)? as i16 as f32,
+        to: word(r, 20)? as i16 as f32,
         reset: if r[27] & 1 != 0 {
-            Some((reset, word(r, 22)? as f32))
+            Some((reset, word(r, 22)? as i16 as f32))
         } else {
             None
         },
     }))
 }
 impl Part {
+    // Notes outside move by octaves. The disc only has notes above. A range
+    // without room for every note is left alone, unmeasured.
+    fn fit(&self, mut key: u8) -> u8 {
+        let (low, high) = self.keys;
+        if low <= 116 && high >= low + 11 {
+            while key > high {
+                key -= 12;
+            }
+            while key < low {
+                key += 12;
+            }
+        }
+        key
+    }
     fn read(items: &[Chunk<'_>]) -> Result<Self> {
         let h = items.need(b"prth")?.data;
         let meter = Meter::read(h)?;
@@ -223,7 +268,9 @@ impl Part {
                 choices.push(1 << i);
             }
         }
+        let [high, low] = bytes(h, 151)?;
         let mut rows = Vec::new();
+        let grids = word(h, 2)? as i64;
         for item in items {
             let (size, offset) = match &item.id {
                 b"note" => (22, 12),
@@ -231,8 +278,10 @@ impl Part {
                 _ => continue,
             };
             for r in records(item.data, size)? {
-                let start = dword(r, 0)? as i32 as i64 * meter.beat / word(h, 2)? as i64
-                    + word(r, offset)? as i16 as i64;
+                // The grid length is cut off first: seven grids do not fill a beat.
+                let grid = dword(r, 0)? as i32 as i64;
+                let grid = grid / grids * meter.beat + grid % grids * meter.grid;
+                let shift = word(r, offset)? as i16 as i64;
                 let duration = dword(r, 8)?;
                 let row = if offset == 12 {
                     let mode = if r[21] == 16 {
@@ -256,12 +305,18 @@ impl Part {
                     };
                     Row::Curve(c)
                 };
-                rows.push((start, dword(r, 4)?, row));
+                rows.push(Timed {
+                    grid,
+                    offset: shift,
+                    variations: dword(r, 4)?,
+                    row,
+                });
             }
         }
         Ok(Self {
             length,
             choices,
+            keys: (low, high),
             rows,
         })
     }
@@ -367,11 +422,16 @@ impl Style {
         }
         Ok(Self { bands, patterns })
     }
-    pub(super) fn pattern(&self, groove: u8) -> Result<&Pattern> {
-        self.patterns
+    fn matching(&self, groove: u8) -> Result<Vec<&Pattern>> {
+        let found = self
+            .patterns
             .iter()
-            .find(|p| p.embellishment == 0 && p.groove.contains(&groove))
-            .ok_or_else(|| Error::other(format!("no pattern for groove {groove}")))
+            .filter(|p| p.embellishment == 0 && p.groove.contains(&groove))
+            .collect::<Vec<_>>();
+        if found.is_empty() {
+            return Err(Error::other(format!("no pattern for groove {groove}")));
+        }
+        Ok(found)
     }
     pub fn motif(&self, name: &str) -> Option<&Pattern> {
         self.patterns
@@ -397,16 +457,16 @@ impl Pattern {
             events.push((0, Event::Band(b.download(loader)?)));
         }
         let mut budget = Budget::new();
-        for i in 0..=repeats {
-            self.expand(
-                i as i64 * self.length,
-                ticks,
-                i,
-                &[],
-                rng,
-                &mut budget,
-                &mut events,
-            )?;
+        let (chords, mutes) = (vec![], Mutes::new());
+        for cycle in 0..=repeats {
+            let pass = Pass {
+                start: cycle as i64 * self.length,
+                end: ticks,
+                cycle,
+                chords: &chords,
+                mutes: &mutes,
+            };
+            self.expand(pass, rng, &mut budget, &mut events)?;
         }
         events.sort_by_key(|e| e.0);
         Ok(Arc::new(Score {
@@ -419,15 +479,13 @@ impl Pattern {
 
     fn expand(
         &self,
-        start: i64,
-        end: i64,
-        cycle: u32,
-        chords: &[(i64, Chord)],
+        pass: Pass<'_>,
         rng: &mut Choices,
         budget: &mut Budget,
         events: &mut Vec<(i64, Event)>,
     ) -> Result<()> {
         budget.spend(self.parts.len() + 1)?;
+        let Pass { start, end, .. } = pass;
         let mut locks = BTreeMap::new();
         for r in &self.parts {
             let part = &r.part;
@@ -437,7 +495,7 @@ impl Pattern {
             let mut select = || match rng.fixed {
                 Some(index) => index as u32,
                 None if r.random => rng.next(),
-                None => cycle,
+                None => pass.cycle,
             };
             let index = if r.lock == 0 {
                 select()
@@ -445,15 +503,18 @@ impl Pattern {
                 *locks.entry(r.lock).or_insert_with(select)
             };
             let mask = part.choices[index as usize % part.choices.len()];
-            let channel = r.channel;
             for origin in (start..end.min(start + self.length)).step_by(part.length as usize) {
                 budget.spend(part.rows.len() + 1)?;
-                for &(offset, variations, ref row) in &part.rows {
-                    if variations & mask == 0 {
+                for t in part.rows.iter().filter(|t| t.variations & mask != 0) {
+                    let grid = origin + t.grid;
+                    if grid >= end {
                         continue;
                     }
-                    let mut at = origin + offset;
-                    let event = match *row {
+                    let Some(channel) = route(pass.mutes, grid, r.channel) else {
+                        continue;
+                    };
+                    let mut at = grid + t.offset;
+                    let event = match t.row {
                         Row::Curve(c) => Event::Controller(channel, c),
                         Row::Note {
                             value,
@@ -468,18 +529,15 @@ impl Pattern {
                                 as u32;
                             let velocity =
                                 (velocity as i64 + rng.jitter(ranges[2])).clamp(1, 127) as u8;
-                            if at + duration as i64 <= 0 {
-                                continue;
-                            }
-                            let n = chords.partition_point(|c| c.0 <= at.max(0));
-                            let chord = if n == 0 {
-                                Chord::default()
-                            } else {
-                                chords[n - 1].1
+                            let n = pass.chords.partition_point(|c| c.0 <= grid);
+                            let chord = match n {
+                                0 => Chord::default(),
+                                _ => pass.chords[n - 1].1,
                             };
                             let Some(key) = chord.pitch(value, mode) else {
                                 continue;
                             };
+                            let key = if mode == 0 { key } else { part.fit(key) };
                             Event::Note(Note {
                                 start: at,
                                 duration,
@@ -489,14 +547,22 @@ impl Pattern {
                             })
                         }
                     };
-                    if at < end {
-                        events.push((at.max(0), event));
-                    }
+                    events.push((at, event));
                 }
             }
         }
         Ok(())
     }
+}
+
+/// One run through a pattern, and what the segment's other tracks add to it.
+#[derive(Clone, Copy)]
+struct Pass<'a> {
+    start: i64,
+    end: i64,
+    cycle: u32,
+    chords: &'a [(i64, Chord)],
+    mutes: &'a Mutes,
 }
 
 // Bound work even for corrupt repeat counts and very short, empty parts.
@@ -518,26 +584,38 @@ pub struct Segment {
     ticks: i64,
     repeats: u32,
     resolution: u32,
-    events: Vec<(i64, Event)>,
-    bands: Vec<(i64, Band)>,
-    groups: BTreeMap<u32, TrackGroup>,
+    events: Vec<(i64, Event)>, // tempo and meter
+    // Tracks with their groups, a bit mask. Simultaneous styles can have
+    // grooves of their own at the same tick and still share a chord track.
+    sequences: Vec<(u32, Vec<Sequenced>)>,
+    bands: Vec<(u32, Vec<(i64, Band)>)>,
+    styles: Vec<(u32, Vec<(i64, Reference)>)>,
+    grooves: Vec<(u32, Vec<(i64, u8)>)>,
+    chords: Vec<(u32, Vec<(i64, Chord)>)>,
+    mutes: Vec<(u32, Mutes)>,
+}
+struct Sequenced {
+    grid: i64,
+    offset: i64,
+    channel: u32,
+    event: Event,
 }
 
-// Simultaneous styles can have different groove commands at the same tick.
-#[derive(Default)]
-struct TrackGroup {
-    styles: Vec<(i64, Reference)>,
-    grooves: Vec<(i64, u8)>,
-    chords: Vec<(i64, Chord)>,
+/// The first track that shares a group with the one that asks.
+fn shared<T>(tracks: &[(u32, T)], groups: u32) -> Option<&T> {
+    tracks.iter().find(|t| t.0 & groups != 0).map(|t| &t.1)
 }
 
 impl Segment {
     pub(crate) fn collections(&self) -> impl Iterator<Item = &Reference> {
-        self.bands.iter().flat_map(|(_, b)| b.collections())
+        self.bands
+            .iter()
+            .flat_map(|(_, bands)| bands)
+            .flat_map(|(_, b)| b.collections())
     }
     pub(crate) fn resolve_styles(&mut self, mut available: impl FnMut(&Reference) -> bool) {
-        for group in self.groups.values_mut() {
-            group.styles.retain(|(_, r)| available(r));
+        for (_, styles) in &mut self.styles {
+            styles.retain(|(_, r)| available(r));
         }
     }
     pub fn parse(data: &[u8]) -> Result<Self> {
@@ -558,8 +636,12 @@ impl Segment {
             repeats,
             resolution: dword(h, 20)?,
             events: vec![],
+            sequences: vec![],
             bands: vec![],
-            groups: BTreeMap::new(),
+            styles: vec![],
+            grooves: vec![],
+            chords: vec![],
+            mutes: vec![],
         };
         let time = |d: &[u8]| -> Result<i64> { Ok((dword(d, 0)? as i32).max(0) as i64) };
         for tr in chunks(root.path(&[b"trkl"])?.data)? {
@@ -572,7 +654,6 @@ impl Segment {
                 .map(|c| dword(c.data, 20))
                 .transpose()?
                 .unwrap_or(1);
-            let tracks = s.groups.entry(group).or_default();
             for item in items {
                 match &item.id {
                     b"trkh" | b"guid" | b"vers" => {}
@@ -582,6 +663,7 @@ impl Segment {
                             b"tims" => 8,
                             _ => 12,
                         };
+                        let (mut grooves, mut mutes) = (vec![], Mutes::new());
                         for d in records(item.data, min)? {
                             let at = time(d)?;
                             if at >= ticks {
@@ -589,10 +671,15 @@ impl Segment {
                             }
                             let e = match &item.id {
                                 b"cmnd" => {
-                                    tracks.grooves.push((at, d[8]));
+                                    grooves.push((at, d[8]));
                                     continue;
                                 }
-                                b"mute" => Event::Map(dword(d, 4)?, dword(d, 8)?),
+                                b"mute" => {
+                                    let to = dword(d, 8)?;
+                                    let to = (to != u32::MAX).then_some(to);
+                                    mutes.insert((dword(d, 4)?, at), to);
+                                    continue;
+                                }
                                 b"tims" => Event::Meter(Meter::read(&d[4..])?),
                                 _ => {
                                     let bpm = f64::from_le_bytes(bytes(
@@ -607,19 +694,26 @@ impl Segment {
                             };
                             s.events.push((at, e));
                         }
+                        match &item.id {
+                            b"cmnd" => s.grooves.push((group, grooves)),
+                            b"mute" => s.mutes.push((group, mutes)),
+                            _ => {}
+                        }
                     }
                     b"seqt" => {
+                        let mut events = vec![];
                         for list in chunks(item.data)? {
                             let notes = &list.id == b"evtl";
                             if !notes && &list.id != b"curl" {
                                 return Err(Error::other("unknown sequence list"));
                             }
                             for r in records(list.data, if notes { 17 } else { 28 })? {
-                                let at = dword(r, 0)? as i32 as i64
-                                    + word(r, if notes { 12 } else { 16 })? as i16 as i64;
-                                if at >= ticks {
+                                let grid = dword(r, 0)? as i32 as i64;
+                                if grid >= ticks {
                                     continue;
                                 }
+                                let offset = word(r, if notes { 12 } else { 16 })? as i16 as i64;
+                                let channel = dword(r, if notes { 8 } else { 12 })?;
                                 let duration = dword(r, 4)?;
                                 let e = if notes {
                                     if r[14] & 0xf0 != 0x90 {
@@ -629,9 +723,9 @@ impl Segment {
                                         )));
                                     }
                                     Event::Note(Note {
-                                        start: at,
+                                        start: grid + offset,
                                         duration,
-                                        channel: dword(r, 8)?,
+                                        channel,
                                         key: r[15],
                                         velocity: r[16],
                                     })
@@ -639,32 +733,44 @@ impl Segment {
                                     let Some(c) = curve(r, duration, dword(r, 8)?)? else {
                                         continue;
                                     };
-                                    Event::Controller(dword(r, 12)?, c)
+                                    Event::Controller(channel, c)
                                 };
-                                s.events.push((at.max(0), e));
+                                events.push(Sequenced {
+                                    grid,
+                                    offset,
+                                    channel,
+                                    event: e,
+                                });
                             }
                         }
+                        s.sequences.push((group, events));
                     }
                     b"sttr" => {
+                        let mut styles = vec![];
                         for r in chunks(item.data)?.iter().filter(|r| &r.id == b"strf") {
                             let at = time(r.path(&[b"stmp"])?.data)?;
                             if at < ticks {
-                                tracks.styles.push((at, reference(r.path(&[b"DMRF"])?)?));
+                                styles.push((at, reference(r.path(&[b"DMRF"])?)?));
                             }
                         }
+                        s.styles.push((group, styles));
                     }
                     b"DMBT" => {
+                        let mut bands = vec![];
                         for r in chunks(item.path(&[b"lbdl"])?.data)?
                             .iter()
                             .filter(|r| &r.id == b"lbnd")
                         {
-                            let at = time(r.path(&[b"bdih"])?.data)?;
+                            // One lies a tick before the start and is sent there.
+                            let at = dword(r.path(&[b"bdih"])?.data, 0)? as i32 as i64;
                             if at < ticks {
-                                s.bands.push((at, Band::read(r.path(&[b"DMBD"])?)?));
+                                bands.push((at, Band::read(r.path(&[b"DMBD"])?)?));
                             }
                         }
+                        s.bands.push((group, bands));
                     }
                     b"cord" => {
+                        let mut chords = vec![];
                         for c in chunks(item.data)?.iter().filter(|c| &c.id == b"crdb") {
                             let d = c.data;
                             let size = dword(d, 0)? as usize;
@@ -680,7 +786,7 @@ impl Segment {
                                 return Err(Error::other("invalid subchord"));
                             }
                             let [root, scale_root] = bytes(sub, 24)?;
-                            tracks.chords.push((
+                            chords.push((
                                 at,
                                 Chord {
                                     root,
@@ -690,6 +796,8 @@ impl Segment {
                                 },
                             ));
                         }
+                        chords.sort_by_key(|e| e.0);
+                        s.chords.push((group, chords));
                     }
                     id => {
                         return Err(Error::other(format!(
@@ -700,9 +808,6 @@ impl Segment {
                 }
             }
         }
-        for tracks in s.groups.values_mut() {
-            tracks.chords.sort_by_key(|e| e.0);
-        }
         Ok(s)
     }
 
@@ -712,28 +817,50 @@ impl Segment {
         loader: &mut impl Loader,
         rng: &mut Choices,
     ) -> Result<Arc<Score>> {
-        let mut base = self.events.clone();
-        for (at, b) in &self.bands {
-            base.push((*at, Event::Band(b.download(loader)?)));
+        let unmuted = Mutes::new();
+        let mutes = |groups| shared(&self.mutes, groups).unwrap_or(&unmuted);
+        // Bands go first, for the notes at the same tick.
+        let mut base = Vec::new();
+        for (groups, bands) in &self.bands {
+            for (at, b) in bands {
+                // Before the start the mutes at the start hold already.
+                let band = b.download(loader)?.route(mutes(*groups), (*at).max(0));
+                base.push((*at, Event::Band(band)));
+            }
         }
-        let mut groups = Vec::new();
-        for tracks in self.groups.values() {
+        base.extend(self.events.iter().cloned());
+        for (groups, events) in &self.sequences {
+            for s in events {
+                let Some(channel) = route(mutes(*groups), s.grid, s.channel) else {
+                    continue;
+                };
+                let event = match s.event.clone() {
+                    Event::Note(n) => Event::Note(Note { channel, ..n }),
+                    Event::Controller(_, c) => Event::Controller(channel, c),
+                    other => other,
+                };
+                base.push((s.grid + s.offset, event));
+            }
+        }
+        let mut players = Vec::new();
+        for (groups, styles) in &self.styles {
             let mut changes = BTreeMap::new();
-            for (at, r) in &tracks.styles {
+            for (at, r) in styles {
                 changes.entry(*at).or_insert((None, None)).0 = Some(loader.style(r)?);
             }
-            for &(at, g) in &tracks.grooves {
+            for &(at, g) in shared(&self.grooves, *groups).into_iter().flatten() {
                 changes.entry(at).or_insert((None, None)).1 = Some(g);
             }
-            groups.push((changes, &tracks.chords, 0));
+            let chords = shared(&self.chords, *groups).map_or(&[][..], Vec::as_slice);
+            players.push((changes, chords, mutes(*groups), 0));
         }
         let mut events = Vec::new();
         let mut budget = Budget::new();
         for pass in 0..=self.repeats {
-            budget.spend(base.len() + groups.len())?;
+            budget.spend(base.len() + players.len())?;
             let origin = self.ticks * pass as i64;
             let mut local = base.clone();
-            for (changes, chords, cycle) in &mut groups {
+            for (changes, chords, mutes, cycle) in &mut players {
                 budget.spend(changes.len())?;
                 let mut changes = changes.iter().peekable();
                 let (mut style, mut groove) = (None, 1);
@@ -745,18 +872,29 @@ impl Segment {
                         groove = *g;
                     }
                     let Some(st) = &style else { continue };
-                    let pattern = st.pattern(groove)?;
-                    if new.is_some()
-                        && !base
-                            .iter()
-                            .any(|(t, e)| *t == at && matches!(e, Event::Meter(_)))
-                    {
-                        local.push((at, Event::Meter(pattern.meter)));
-                    }
+                    let patterns = st.matching(groove)?;
                     let end = changes.peek().map_or(self.ticks, |&(&t, _)| t);
-                    for bar in (at..end).step_by(pattern.length as usize) {
-                        pattern.expand(bar, end, *cycle, chords, rng, &mut budget, &mut local)?;
+                    let mut start = at;
+                    while start < end {
+                        let pattern = patterns[rng.pick(patterns.len())];
+                        if start == at
+                            && new.is_some()
+                            && !base
+                                .iter()
+                                .any(|(t, e)| *t == at && matches!(e, Event::Meter(_)))
+                        {
+                            local.push((at, Event::Meter(pattern.meter)));
+                        }
+                        let pass = Pass {
+                            start,
+                            end,
+                            cycle: *cycle,
+                            chords,
+                            mutes,
+                        };
+                        pattern.expand(pass, rng, &mut budget, &mut local)?;
                         *cycle += 1;
+                        start += pattern.length;
                     }
                 }
             }

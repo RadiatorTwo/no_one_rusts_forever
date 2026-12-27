@@ -283,20 +283,299 @@ fn put_system_time(p: u32, st: [u16; 8]) {
     }
 }
 
-/// GetSystemTime and GetLocalTime: UTC (the time zone is UTC).
-fn get_local_time(c: &mut Cpu) -> u32 {
+/// GetSystemTime(SYSTEMTIME*): UTC.
+fn get_system_time(c: &mut Cpu) -> u32 {
     put_system_time(arg(c, 0), system_time(file_time_now()));
     0
 }
 
-/// FileTimeToLocalFileTime and back: the same (UTC).
+/// GetLocalTime(SYSTEMTIME*)
+fn get_local_time(c: &mut Cpu) -> u32 {
+    let now = file_time_now();
+    let local = time_zone(now).to_local(now, now).unwrap_or(now);
+    put_system_time(arg(c, 0), system_time(local));
+    0
+}
+
+/// FileTimeToLocalFileTime(FILETIME*, FILETIME*): by today's offset, whatever the date is, as
+/// Windows does.
 fn file_time_to_local_file_time(c: &mut Cpu) -> u32 {
+    let now = file_time_now();
+    convert_file_time(c, |t| time_zone(now).to_local(t, now))
+}
+
+/// LocalFileTimeToFileTime(FILETIME*, FILETIME*): the way back, by the same offset.
+fn local_file_time_to_file_time(c: &mut Cpu) -> u32 {
+    let now = file_time_now();
+    convert_file_time(c, |t| time_zone(now).to_utc(t, now))
+}
+
+fn convert_file_time(c: &mut Cpu, f: impl Fn(u64) -> Option<u64>) -> u32 {
     let m = mem();
     let (from, to) = (arg(c, 0), arg(c, 1));
-    let (lo, hi) = (m.rd32(from), m.rd32(from + 4));
-    m.wr32(to, lo);
-    m.wr32(to + 4, hi);
+    let Some(t) = f(m.rd32(from) as u64 | (m.rd32(from + 4) as u64) << 32) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    m.wr32(to, t as u32);
+    m.wr32(to + 4, (t >> 32) as u32);
     1
+}
+
+/// Standard time or daylight saving time, as in TIME_ZONE_INFORMATION.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Season {
+    /// UTF-16, ending in 0
+    name: [u16; 32],
+    /// when it begins, in the local time until then, as SYSTEMTIME's fields: year 0 is every
+    /// year, the day then the weekday's n-th in the month (5: the last). Month 0: no seasons.
+    date: [u16; 8],
+    /// minutes added to the zone's `bias`
+    bias: i32,
+}
+
+/// The host's time zone. Every function that has to do with local time takes it from here, so
+/// that they agree: a C runtime makes time() of GetLocalTime and GetTimeZoneInformation, and
+/// localtime() of the latter's dates.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct TimeZone {
+    /// UTC = local time + bias (minutes)
+    bias: i32,
+    standard: Season,
+    daylight: Season,
+}
+
+const MINUTE: i64 = 60 * 10_000_000; // in FILETIME's steps
+
+/// When a season's date is in `year`, in the local time it is given in.
+fn season_start(date: &[u16; 8], year: i64) -> i64 {
+    let [every, month, weekday, day, h, mi, s, ms] = date.map(i64::from);
+    let at = |d| file_time_of(year, month, d, h, mi, s, ms) as i64;
+    if every != 0 {
+        return at(day);
+    }
+    let first = file_time_of(year, month, 1, 0, 0, 0, 0);
+    let mut d = 1 + (weekday - system_time(first)[2] as i64).rem_euclid(7) + 7 * (day - 1);
+    while d > month_days(year, month) {
+        d -= 7;
+    }
+    at(d)
+}
+
+fn month_days(year: i64, month: i64) -> i64 {
+    let (y, m) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    let first = |y, m| file_time_of(y, m, 1, 0, 0, 0, 0);
+    ((first(y, m) - first(year, month)) / (1440 * MINUTE as u64)) as i64
+}
+
+impl TimeZone {
+    /// At `t` (UTC): TIME_ZONE_ID_UNKNOWN (no seasons), _STANDARD or _DAYLIGHT, and the minutes
+    /// from local time to UTC.
+    fn at(&self, t: u64) -> (u32, i32) {
+        if self.standard.date[1] == 0 || self.daylight.date[1] == 0 {
+            return (0, self.bias);
+        }
+        let standard = self.bias + self.standard.bias;
+        let daylight = self.bias + self.daylight.bias;
+        let t = t as i64;
+        let year = system_time((t - standard as i64 * MINUTE).max(0) as u64)[0] as i64;
+        // each begins in the other's time
+        let summer = season_start(&self.daylight.date, year) + standard as i64 * MINUTE;
+        let winter = season_start(&self.standard.date, year) + daylight as i64 * MINUTE;
+        let in_summer = if summer < winter {
+            (summer..winter).contains(&t)
+        } else {
+            !(winter..summer).contains(&t)
+        };
+        if in_summer { (2, daylight) } else { (1, standard) }
+    }
+
+    /// UTC to local time by the offset of `now` (None: outside of FILETIME's range).
+    fn to_local(&self, t: u64, now: u64) -> Option<u64> {
+        t.checked_add_signed(-self.at(now).1 as i64 * MINUTE)
+    }
+
+    fn to_utc(&self, t: u64, now: u64) -> Option<u64> {
+        t.checked_add_signed(self.at(now).1 as i64 * MINUTE)
+    }
+
+    /// The bytes of TIME_ZONE_INFORMATION.
+    fn bytes(&self) -> Vec<u8> {
+        let mut b = self.bias.to_le_bytes().to_vec();
+        for s in [&self.standard, &self.daylight] {
+            b.extend(s.name.iter().chain(&s.date).flat_map(|v| v.to_le_bytes()));
+            b.extend(s.bias.to_le_bytes());
+        }
+        b
+    }
+}
+
+/// The host's time zone, with this year's rules (UTC if it cannot be told).
+#[cfg(windows)]
+fn time_zone(_now: u64) -> TimeZone {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    let mut z = TIME_ZONE_INFORMATION::default();
+    // SAFETY: a valid structure for the call to fill
+    if unsafe { GetTimeZoneInformation(&mut z) } == u32::MAX {
+        return TimeZone::default();
+    }
+    let season = |name, d: SYSTEMTIME, bias| Season {
+        name,
+        date: [
+            d.wYear,
+            d.wMonth,
+            d.wDayOfWeek,
+            d.wDay,
+            d.wHour,
+            d.wMinute,
+            d.wSecond,
+            d.wMilliseconds,
+        ],
+        bias,
+    };
+    TimeZone {
+        bias: z.Bias,
+        standard: season(z.StandardName, z.StandardDate, z.StandardBias),
+        daylight: season(z.DaylightName, z.DaylightDate, z.DaylightBias),
+    }
+}
+
+/// The host's time zone, with this year's rules: worked out from the C library's answers once
+/// a day.
+#[cfg(unix)]
+fn time_zone(now: u64) -> TimeZone {
+    static ZONE: Mutex<Option<(i64, TimeZone)>> = Mutex::new(None);
+    let now = unix_seconds(now);
+    let day = now.div_euclid(86400);
+    let mut zone = ZONE.lock().unwrap();
+    if let Some((d, z)) = &*zone
+        && *d == day
+    {
+        return z.clone();
+    }
+    let z = zone_from(host_offset, now);
+    *zone = Some((day, z.clone()));
+    z
+}
+
+/// The host's offset (seconds east of UTC) at a time (seconds since 1970), and its name.
+#[cfg(unix)]
+fn host_offset(t: i64) -> (i64, String) {
+    let t = t as libc::time_t;
+    // SAFETY: all zeros is a valid `tm`, and localtime_r fills it. tm_zone then points to a
+    // string of the C library that stays; it is copied at once.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() || tm.tm_zone.is_null() {
+            return (0, "UTC".into());
+        }
+        let name = std::ffi::CStr::from_ptr(tm.tm_zone);
+        (tm.tm_gmtoff as i64, name.to_string_lossy().into_owned())
+    }
+}
+
+/// A FILETIME in seconds since 1970, and back.
+#[cfg(any(unix, test))]
+fn unix_seconds(t: u64) -> i64 {
+    (t / 10_000_000) as i64 - 11_644_473_600
+}
+
+#[cfg(any(unix, test))]
+fn from_unix_seconds(t: i64) -> u64 {
+    (t + 11_644_473_600) as u64 * 10_000_000
+}
+
+/// A zone as Windows describes it, from its offset and name at any time (`host_offset`): the
+/// year of `now` has two changes, there and back, or the zone has no seasons.
+#[cfg(any(unix, test))]
+fn zone_from(offset: impl Fn(i64) -> (i64, String), now: i64) -> TimeZone {
+    /// The years compared to find the rule: enough for a date to fall on every weekday.
+    const YEARS: i64 = 12;
+    let name = |t| {
+        let mut n = [0; 32];
+        for (to, from) in n[..31].iter_mut().zip(offset(t).1.encode_utf16()) {
+            *to = from;
+        }
+        n
+    };
+    // the changes of a year: when, and the offsets before and after
+    let changes = |year: i64| {
+        let start = |y| unix_seconds(file_time_of(y, 1, 1, 0, 0, 0, 0));
+        let mut found = Vec::new();
+        for day in (start(year)..start(year + 1)).step_by(86400) {
+            let (mut lo, mut hi) = (day, day + 86400);
+            let (before, after) = (offset(lo).0, offset(hi).0);
+            if before == after {
+                continue;
+            }
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2;
+                if offset(mid).0 == before { lo = mid } else { hi = mid }
+            }
+            found.push((hi, before, after));
+        }
+        found
+    };
+    let year = system_time(from_unix_seconds(now))[0] as i64;
+    let this = changes(year);
+    let (summer, winter) = match this[..] {
+        [a, b] if a.1 == b.2 && a.2 == b.1 => {
+            if a.2 > a.1 { (0, 1) } else { (1, 0) }
+        }
+        _ => {
+            let season = Season {
+                name: name(now),
+                ..Default::default()
+            };
+            return TimeZone {
+                bias: (-offset(now).0 / 60) as i32,
+                standard: season.clone(),
+                daylight: season,
+            };
+        }
+    };
+    let years: Vec<_> = (year + 1..year + YEARS).map(changes).collect();
+    let date = |k: usize| {
+        // in the local time until then
+        let local = |c: &(i64, i64, i64)| system_time(from_unix_seconds(c.0 + c.1));
+        let first = local(&this[k]);
+        let all: Option<Vec<_>> = std::iter::once(Some(first))
+            .chain(years.iter().map(|y| y.get(k).map(local)))
+            .collect();
+        let rule = all.and_then(|all| {
+            let same = |d: &[u16; 8]| d[1..3] == first[1..3] && d[4..] == first[4..];
+            let nth = |d: &[u16; 8]| (d[3] - 1) / 7 + 1;
+            let last = |d: &[u16; 8]| d[3] as i64 + 7 > month_days(d[0] as i64, d[1] as i64);
+            if !all.iter().all(same) {
+                None
+            } else if all.iter().all(last) {
+                Some(5)
+            } else {
+                all.iter().all(|d| nth(d) == nth(&first)).then(|| nth(&first))
+            }
+        });
+        let [_, month, weekday, _, h, m, s, ms] = first;
+        match rule {
+            Some(n) => [0, month, weekday, n, h, m, s, ms],
+            // no rule of this kind: this year's date
+            None => first,
+        }
+    };
+    let (standard, daylight) = (this[summer].1, this[summer].2);
+    TimeZone {
+        bias: (-standard / 60) as i32,
+        standard: Season {
+            name: name(this[winter].0),
+            date: date(winter),
+            bias: 0,
+        },
+        daylight: Season {
+            name: name(this[summer].0),
+            date: date(summer),
+            bias: ((standard - daylight) / 60) as i32,
+        },
+    }
 }
 
 fn file_time_to_system_time(c: &mut Cpu) -> u32 {
@@ -630,10 +909,12 @@ fn get_current_process_id(_: &mut Cpu) -> u32 {
     0x100
 }
 
-/// No time zone (UTC): TIME_ZONE_INFORMATION zeroed, TIME_ZONE_ID_UNKNOWN.
+/// GetTimeZoneInformation(TIME_ZONE_INFORMATION*): the host's zone; answers the season.
 fn get_time_zone_information(c: &mut Cpu) -> u32 {
-    mem().slice(arg(c, 0), 172).fill(0);
-    0
+    let now = file_time_now();
+    let zone = time_zone(now);
+    mem().slice(arg(c, 0), 172).copy_from_slice(&zone.bytes());
+    zone.at(now).0
 }
 
 fn get_startup_info(c: &mut Cpu) -> u32 {
@@ -3082,10 +3363,10 @@ pub const IMPORTS: &[Import] = &[
     ("GlobalReAlloc", 3, local_realloc),
     ("GlobalSize", 1, local_size),
     ("GlobalFlags", 1, ret0),
-    ("GetSystemTime", 1, get_local_time),
+    ("GetSystemTime", 1, get_system_time),
     ("GetLocalTime", 1, get_local_time),
     ("FileTimeToLocalFileTime", 2, file_time_to_local_file_time),
-    ("LocalFileTimeToFileTime", 2, file_time_to_local_file_time),
+    ("LocalFileTimeToFileTime", 2, local_file_time_to_file_time),
     ("FileTimeToSystemTime", 2, file_time_to_system_time),
     ("SystemTimeToFileTime", 2, system_time_to_file_time),
     ("CompareFileTime", 2, compare_file_time),
@@ -3336,6 +3617,243 @@ mod tests {
         free(stack);
     }
 
+    /// A zone by its UTC offset (minutes east) and the seasons' dates (standard, daylight).
+    fn zone(east: i32, dates: Option<([u16; 8], [u16; 8])>) -> super::TimeZone {
+        let season = |n: u8, date, bias| {
+            let mut name = [0; 32];
+            name[0] = n as u16;
+            super::Season { name, date, bias }
+        };
+        let (s, d) = dates.unwrap_or_default();
+        let (name, bias) = if dates.is_some() { (b'D', -60) } else { (b'S', 0) };
+        super::TimeZone {
+            bias: -east,
+            standard: season(b'S', s, 0),
+            daylight: season(name, d, bias),
+        }
+    }
+
+    /// Berlin, Sydney, New York (a 2nd and a 1st Sunday), Phoenix and India (no seasons).
+    fn zones() -> [super::TimeZone; 5] {
+        let berlin = ([0, 10, 0, 5, 3, 0, 0, 0], [0, 3, 0, 5, 2, 0, 0, 0]);
+        let sydney = ([0, 4, 0, 1, 3, 0, 0, 0], [0, 10, 0, 1, 2, 0, 0, 0]);
+        let new_york = ([0, 11, 0, 1, 2, 0, 0, 0], [0, 3, 0, 2, 2, 0, 0, 0]);
+        [
+            zone(60, Some(berlin)),
+            zone(600, Some(sydney)),
+            zone(-300, Some(new_york)),
+            zone(-420, None),
+            zone(330, None),
+        ]
+    }
+
+    /// Day, hour and minute of the local time at a UTC time of 2026, and the season's number.
+    fn local(z: &super::TimeZone, mo: i64, d: i64, h: i64, mi: i64) -> (u16, u16, u16, u32) {
+        let t = super::file_time_of(2026, mo, d, h, mi, 0, 0);
+        let l = super::system_time(z.to_local(t, t).unwrap());
+        assert_eq!(z.to_utc(z.to_local(t, t).unwrap(), t), Some(t));
+        (l[3], l[4], l[5], z.at(t).0)
+    }
+
+    #[test]
+    fn local_time_in_winter_and_summer() {
+        let [berlin, sydney, _, phoenix, india] = zones();
+        assert_eq!(local(&berlin, 1, 15, 19, 38), (15, 20, 38, 1));
+        assert_eq!(local(&berlin, 7, 15, 19, 38), (15, 21, 38, 2));
+        assert_eq!(local(&sydney, 1, 15, 19, 38), (16, 6, 38, 2));
+        assert_eq!(local(&sydney, 7, 15, 19, 38), (16, 5, 38, 1));
+        for month in [1, 7] {
+            assert_eq!(local(&phoenix, month, 15, 19, 38), (15, 12, 38, 0));
+            assert_eq!(local(&india, month, 15, 19, 38), (16, 1, 8, 0));
+        }
+    }
+
+    #[test]
+    fn the_seasons_change_to_the_minute() {
+        let [berlin, sydney, ..] = zones();
+        // Berlin 2026: 29 March and 25 October, both at 01:00 UTC
+        assert_eq!(local(&berlin, 3, 29, 0, 59), (29, 1, 59, 1));
+        assert_eq!(local(&berlin, 3, 29, 1, 0), (29, 3, 0, 2));
+        assert_eq!(local(&berlin, 10, 25, 0, 59), (25, 2, 59, 2));
+        assert_eq!(local(&berlin, 10, 25, 1, 0), (25, 2, 0, 1));
+        // Sydney 2026: 5 April and 4 October, both at 16:00 UTC the day before
+        assert_eq!(local(&sydney, 4, 4, 15, 59), (5, 2, 59, 2));
+        assert_eq!(local(&sydney, 4, 4, 16, 0), (5, 2, 0, 1));
+        assert_eq!(local(&sydney, 10, 3, 15, 59), (4, 1, 59, 1));
+        assert_eq!(local(&sydney, 10, 3, 16, 0), (4, 3, 0, 2));
+        // the year changes in local time first
+        assert_eq!(local(&sydney, 12, 31, 23, 0), (1, 10, 0, 2));
+    }
+
+    /// FileTimeToLocalFileTime takes the offset of now, not of the date.
+    #[test]
+    fn file_times_take_todays_offset() {
+        let [berlin, ..] = zones();
+        let at = |mo| super::file_time_of(2026, mo, 15, 12, 0, 0, 0);
+        let hour = |t, now| super::system_time(berlin.to_local(t, now).unwrap())[4];
+        assert_eq!(hour(at(7), at(1)), 13);
+        assert_eq!(hour(at(1), at(7)), 14);
+        // before 1601 there is no FILETIME
+        assert_eq!(berlin.to_utc(0, at(1)), None);
+    }
+
+    /// TIME_ZONE_INFORMATION's layout, and time() as a C runtime makes it of the structure.
+    #[test]
+    fn time_zone_information_agrees_with_the_local_time() {
+        for z in zones() {
+            let b = z.bytes();
+            assert_eq!(b.len(), 172);
+            let long = |p: usize| i32::from_le_bytes(b[p..p + 4].try_into().unwrap());
+            let date = |p: usize| -> [u16; 8] {
+                std::array::from_fn(|k| u16::from_le_bytes([b[p + 2 * k], b[p + 2 * k + 1]]))
+            };
+            assert_eq!(long(0), z.bias);
+            assert_eq!((b[4], date(68), long(84)), (b'S', z.standard.date, 0));
+            assert_eq!((date(152), long(168)), (z.daylight.date, z.daylight.bias));
+            for month in 1..=12 {
+                let t = super::file_time_of(2026, month, 15, 12, 0, 0, 0);
+                let bias = long(0) + if z.at(t).0 == 2 { long(168) } else { long(84) };
+                let local = z.to_local(t, t).unwrap() as i64;
+                assert_eq!(local + bias as i64 * super::MINUTE, t as i64);
+            }
+        }
+    }
+
+    /// The Linux side: the zone worked out of offsets alone is the zone they came from.
+    #[test]
+    fn a_zone_is_found_from_its_offsets() {
+        let hour = |z: &super::TimeZone, t: i64| {
+            let (id, bias) = z.at(super::from_unix_seconds(t));
+            (-60 * bias as i64, if id == 2 { "D" } else { "S" }.to_string())
+        };
+        for year in [2026, 2027, 2028] {
+            let now = super::unix_seconds(super::file_time_of(year, 6, 1, 0, 0, 0, 0));
+            for z in zones() {
+                assert_eq!(super::zone_from(|t| hour(&z, t), now), z);
+            }
+            // Jerusalem in spring: the Friday before the last Sunday of March, which is no n-th
+            // Friday. This year's date then, right for all of the year.
+            let start = |y| {
+                let sunday = super::season_start(&[0, 3, 0, 5, 2, 0, 0, 0], y);
+                super::unix_seconds((sunday - 2 * 1440 * super::MINUTE) as u64) - 7200
+            };
+            let end = |y| {
+                let sunday = super::season_start(&[0, 10, 0, 5, 2, 0, 0, 0], y);
+                super::unix_seconds(sunday as u64) - 10800
+            };
+            let jerusalem = |t: i64| {
+                let y = super::system_time(super::from_unix_seconds(t))[0] as i64;
+                let summer = (start(y)..end(y)).contains(&t);
+                (if summer { 10800 } else { 7200 }, String::new())
+            };
+            let z = super::zone_from(jerusalem, now);
+            assert_eq!(z.daylight.date[0] as i64, year);
+            assert_eq!(z.standard.date, [0, 10, 0, 5, 2, 0, 0, 0]);
+            let first = super::unix_seconds(super::file_time_of(year, 1, 1, 0, 0, 0, 0));
+            for t in (first..first + 365 * 86400).step_by(1800) {
+                assert_eq!(hour(&z, t).0, jerusalem(t).0);
+            }
+        }
+    }
+
+    /// The C library's zone, whichever the machine has: right for every half hour of this year.
+    #[cfg(unix)]
+    #[test]
+    fn the_hosts_zone_follows_the_c_library() {
+        let now = super::file_time_now();
+        let z = super::time_zone(now);
+        println!("{z:?}");
+        if z.standard.date[1] == 0 {
+            return; // no seasons, or a change that is no season
+        }
+        let year = super::system_time(now)[0] as i64;
+        let first = super::unix_seconds(super::file_time_of(year, 1, 1, 0, 0, 0, 0));
+        for t in (first..first + 365 * 86400).step_by(1800) {
+            let bias = z.at(super::from_unix_seconds(t)).1 as i64;
+            assert_eq!(-60 * bias, super::host_offset(t).0, "at {t}");
+        }
+    }
+    /// Windows' own conversion, given the same fixed zones, every half hour of three years.
+    #[cfg(windows)]
+    #[test]
+    fn local_time_is_the_one_windows_computes() {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::Time::{
+            SystemTimeToTzSpecificLocalTime, TIME_ZONE_INFORMATION,
+        };
+        let to = |f: [u16; 8]| SYSTEMTIME {
+            wYear: f[0],
+            wMonth: f[1],
+            wDayOfWeek: f[2],
+            wDay: f[3],
+            wHour: f[4],
+            wMinute: f[5],
+            wSecond: f[6],
+            wMilliseconds: f[7],
+        };
+        for z in zones() {
+            let info = TIME_ZONE_INFORMATION {
+                Bias: z.bias,
+                StandardName: z.standard.name,
+                StandardDate: to(z.standard.date),
+                StandardBias: z.standard.bias,
+                DaylightName: z.daylight.name,
+                DaylightDate: to(z.daylight.date),
+                DaylightBias: z.daylight.bias,
+            };
+            let first = super::file_time_of(2026, 1, 1, 0, 0, 0, 0);
+            for k in 0..3 * 365 * 48 {
+                let t = first + k * 30 * super::MINUTE as u64;
+                let (utc, mut l) = (to(super::system_time(t)), SYSTEMTIME::default());
+                // SAFETY: valid structures
+                assert_ne!(
+                    unsafe { SystemTimeToTzSpecificLocalTime(&info, &utc, &mut l) },
+                    0
+                );
+                let ours = super::system_time(z.to_local(t, t).unwrap());
+                let theirs = [l.wYear, l.wMonth, l.wDayOfWeek, l.wDay, l.wHour, l.wMinute];
+                assert_eq!(ours[..6], theirs);
+            }
+        }
+    }
+
+    /// The imports as the game calls them, in whatever zone the machine has.
+    #[test]
+    fn the_local_time_imports_agree() {
+        use super::*;
+        use recomp::rt::ESP;
+        crate::platform::reserve_memory();
+        let mut c = Cpu::new(mem());
+        let p = alloc(0x200);
+        c.r[ESP] = p;
+        let mut call = |f: fn(&mut Cpu) -> u32, a: u32, b: u32| {
+            mem().wr32(p + 4, a);
+            mem().wr32(p + 8, b);
+            f(&mut c)
+        };
+        let (utc, local, info, ft) = (p + 0x20, p + 0x30, p + 0x40, p + 0x100);
+        let rd = |a: u32| mem().rd32(a) as u64 | (mem().rd32(a + 4) as u64) << 32;
+        call(get_system_time, utc, 0);
+        call(get_local_time, local, 0);
+        let season = call(get_time_zone_information, info, 0);
+        call(system_time_to_file_time, utc, ft);
+        call(system_time_to_file_time, local, ft + 8);
+        assert_eq!(call(file_time_to_local_file_time, ft, ft + 16), 1);
+        assert_eq!(call(local_file_time_to_file_time, ft + 16, ft + 24), 1);
+        assert_eq!(rd(ft + 24), rd(ft));
+        // the clock went on by a moment between the first two
+        let near = |a: u64, b: u64| a.abs_diff(b) < MINUTE as u64 / 2;
+        assert!(near(rd(ft + 16), rd(ft + 8)));
+        let long = |o: u32| mem().rd32(info + o) as i32 as i64;
+        let bias = long(0)
+            + match season {
+                2 => long(168),
+                1 => long(84),
+                _ => 0,
+            };
+        assert!(near((rd(ft + 8) as i64 + bias * MINUTE) as u64, rd(ft)));
+        free(p);
+    }
     /// The first GetTempPathA of a run removes only the empty .TMP files of the folder.
     #[test]
     fn empty_temp_files_are_cleared_and_nothing_else() {

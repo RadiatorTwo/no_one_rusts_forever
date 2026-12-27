@@ -47,10 +47,8 @@ struct Sample {
     bits: u32,
     /// 8-bit samples are signed (DIG_PCM_SIGN)
     signed8: bool,
-    /// double buffering: the buffers loaded and not played yet, in order, and the one to fill
-    /// next
-    queued: VecDeque<u32>,
-    fill: u32,
+    /// double buffering (AIL_load_sample_buffer)
+    stream: Stream,
     /// AIL_set_sample_user_data's values
     user: [u32; 8],
     /// 0...127
@@ -71,6 +69,35 @@ struct Sample {
     dist_raw: [u32; 4],
 }
 
+/// The two buffers of a stream, as mss32.dll 6 keeps them in the sample (its offsets).
+#[derive(Clone, Default)]
+struct Stream {
+    /// a buffer was loaded since the sample was set up or started otherwise (+6Ch is 2)
+    on: bool,
+    /// the buffers loaded and not played to their end, the one that plays first
+    queued: VecDeque<u32>,
+    /// the buffer that plays, or played last (+38h)
+    current: u32,
+    /// what AIL_sample_buffer_ready gave out last (+3Ch)
+    asked: Asked,
+    /// a load of 0 bytes into this buffer: the stream ends before it (+24h, +28h)
+    end: [bool; 2],
+    /// the current buffer is over and the other holds nothing new (+40h)
+    starved: bool,
+}
+
+/// How far AIL_sample_buffer_ready has given out buffers.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+enum Asked {
+    /// none yet (-2)
+    #[default]
+    Nothing,
+    /// buffer 0 (-1)
+    First,
+    /// the other one while this one was current
+    During(u32),
+}
+
 /// A distance word of AIL_set_3D_sample_distances: games written for Miles 5.0h may pass
 /// integers (pushed as immediates, such as 200 and 63), not floats; read as floats they are
 /// denormals far under one unit, which put every sound past its maximum distance and
@@ -88,8 +115,7 @@ impl Sample {
             channels: 1,
             bits: 16,
             signed8: false,
-            queued: VecDeque::new(),
-            fill: 0,
+            stream: Stream::default(),
             user: [0; 8],
             volume: 127,
             pan: 64,
@@ -560,6 +586,7 @@ fn set_file(h: u32, file: u32) -> u32 {
     with_sample(h, |s| {
         (s.data, s.bytes, s.rate, s.channels, s.bits) = (data, bytes, rate, channels, bits);
         s.status = SMP_DONE;
+        s.stream = Stream::default();
     })
     .map_or(0, |_| 1)
 }
@@ -869,6 +896,7 @@ fn start_sample(c: &mut Cpu) -> u32 {
     let s = with_sample(h, |s| {
         s.status = SMP_PLAYING;
         s.from = 0;
+        s.stream = Stream::default();
         s.clone()
     });
     if let Some(s) = s {
@@ -890,6 +918,7 @@ fn start_sample(c: &mut Cpu) -> u32 {
 fn stop_sample(c: &mut Cpu) -> u32 {
     let h = arg(c, 0);
     with_sample(h, |s| {
+        s.played(h);
         if s.status == SMP_PLAYING {
             s.status = SMP_STOPPED;
         }
@@ -911,10 +940,16 @@ fn resume_sample(c: &mut Cpu) -> u32 {
         if before == SMP_STOPPED || s.data != 0 && s.bytes != 0 {
             s.status = SMP_PLAYING;
         }
+        if before == SMP_DONE {
+            s.stream = Stream::default();
+        }
         s.clone()
     });
     if before == SMP_STOPPED {
-        super::dsound::sample_pause(h, false);
+        // (a stream that had run dry has nothing to go on with until the next load)
+        if s.is_some_and(|s| !s.stream.starved) {
+            super::dsound::sample_pause(h, false);
+        }
     } else if let Some(s) = s {
         ail_log!("AIL_resume_sample({h:#x}): from {} of {} bytes at {:#x}", s.from, s.bytes, s.data);
         s.start(h);
@@ -945,7 +980,12 @@ fn set_3d_sample_offset(c: &mut Cpu) -> u32 {
 
 fn end_sample(c: &mut Cpu) -> u32 {
     let h = arg(c, 0);
-    with_sample(h, |s| s.status = SMP_DONE);
+    with_sample(h, |s| {
+        s.played(h);
+        s.status = SMP_DONE;
+        s.stream.queued.clear();
+        s.stream.starved = s.stream.on;
+    });
     super::dsound::sample_end(h);
     0
 }
@@ -954,9 +994,17 @@ fn sample_status(c: &mut Cpu) -> u32 {
     status(arg(c, 0))
 }
 
-/// A sample's status now: one played to its end is done.
+/// A sample's status now: one played to its end is done; a stream only when its end was loaded
+/// (`Sample::played`), one that waits for its next buffer is still playing.
 fn status(h: u32) -> u32 {
-    let st = with_sample(h, |s| s.status).unwrap_or(SMP_FREE);
+    let (st, stream) = with_sample(h, |s| {
+        s.played(h);
+        (s.status, s.stream.on)
+    })
+    .unwrap_or((SMP_FREE, false));
+    if stream {
+        return st;
+    }
     if st == SMP_PLAYING && !super::dsound::sample_playing(h) {
         with_sample(h, |s| s.status = SMP_DONE);
         return SMP_DONE;
@@ -997,47 +1045,105 @@ fn minimum_sample_buffer_size(c: &mut Cpu) -> u32 {
     ((rate * block / 20).div_ceil(2048) * 2048).max(2048)
 }
 
-/// Drop the buffers the voice has played from the queue.
-fn played(h: u32, s: &mut Sample) {
-    let done = super::dsound::sample_take_done(h);
-    for _ in 0..done {
-        s.queued.pop_front();
-    }
-    if !super::dsound::sample_playing(h) {
+impl Sample {
+    /// Bring the stream up to what the voice has played. A buffer that is over gives way to the
+    /// other if that was loaded; if not, the sample is done when the other was loaded with 0
+    /// bytes, else it keeps playing and waits (mss32.dll 0x21111be0, 0x211119c0).
+    fn played(&mut self, h: u32) {
+        let s = &mut self.stream;
+        if !s.on {
+            return;
+        }
+        for _ in 0..super::dsound::sample_take_done(h) {
+            s.queued.pop_front();
+            s.current = s.queued.front().copied().unwrap_or(s.current);
+        }
+        if self.status == SMP_STOPPED || super::dsound::sample_playing(h) {
+            return;
+        }
+        // (one still queued here ended since the count was taken, or was too short to play)
+        s.current = s.queued.back().copied().unwrap_or(s.current);
         s.queued.clear();
+        if self.status == SMP_PLAYING {
+            s.starved = true;
+            if s.end[(s.current ^ 1) as usize] {
+                self.status = SMP_DONE;
+            }
+        }
     }
 }
 
-/// AIL_sample_buffer_ready(S): the buffer to fill next, or -1 while both are queued.
+/// AIL_sample_buffer_ready(S): the buffer to fill next, or -1. Each is given out once: first 0,
+/// then 1, then the one that is over when the other begins (mss32.dll 0x21114180). After a load
+/// of 0 bytes none begins any more, so the answer stays -1 (Bink fills until it is -1).
 fn sample_buffer_ready(c: &mut Cpu) -> u32 {
     let h = arg(c, 0);
     with_sample(h, |s| {
-        played(h, s);
-        if s.queued.len() < 2 { s.fill } else { u32::MAX }
+        s.played(h);
+        let s = &mut s.stream;
+        match s.asked {
+            Asked::Nothing => {
+                s.end[1] = false;
+                s.asked = Asked::First;
+                0
+            }
+            Asked::First => {
+                s.asked = Asked::During(s.current);
+                1
+            }
+            Asked::During(b) if b == s.current => u32::MAX,
+            Asked::During(_) => {
+                s.asked = Asked::During(s.current);
+                s.current ^ 1
+            }
+        }
     })
     .unwrap_or(u32::MAX)
 }
 
-/// AIL_load_sample_buffer(S, buffer, data, bytes): queued to play (0 bytes: no more).
+/// AIL_load_sample_buffer(S, buffer, data, bytes): plays after the current one. 0 bytes: the
+/// stream ends with the current one; the status stays as it is until then (mss32.dll
+/// 0x21114100).
 fn load_sample_buffer(c: &mut Cpu) -> u32 {
-    let (h, n, data, bytes) = (arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3));
+    let (h, n, data, bytes) = (arg(c, 0), arg(c, 1) & 1, arg(c, 2), arg(c, 3));
     ail_log!("AIL_load_sample_buffer({h:#x}, {n}, {data:#x}, {bytes})");
-    if bytes == 0 {
-        return 0;
-    }
     let start = with_sample(h, |s| {
-        played(h, s);
-        s.fill = (n & 1) ^ 1;
-        s.queued.push_back(n);
+        s.played(h);
+        let st = &mut s.stream;
+        // a player that loads without having asked is not asked for the same buffer again (the
+        // original would; its data would then be replaced before it was heard)
+        match st.asked {
+            Asked::Nothing if n == 0 => st.asked = Asked::First,
+            Asked::First if n == 1 => st.asked = Asked::During(st.current),
+            Asked::During(b) if b != st.current && n != st.current => {
+                st.asked = Asked::During(st.current)
+            }
+            _ => {}
+        }
+        st.end[n as usize] = bytes == 0;
+        let dry = std::mem::take(&mut st.starved);
+        if bytes == 0 {
+            return None;
+        }
+        st.on = true;
+        if s.status == SMP_STOPPED && !dry {
+            super::dsound::sample_pause(h, false);
+        }
         s.status = SMP_PLAYING;
         if super::dsound::sample_playing(h) {
+            if st.queued.is_empty() {
+                // a sound started otherwise: it is the current buffer
+                st.queued.push_back(st.current);
+            }
+            st.queued.push_back(n);
             super::dsound::sample_queue(h, data, bytes);
-            None
-        } else {
-            let mut one = s.clone();
-            (one.data, one.bytes, one.loop_count) = (data, bytes, 1);
-            Some(one)
+            return None;
         }
+        st.queued = [n].into();
+        st.current = n;
+        let mut one = s.clone();
+        (one.data, one.bytes, one.loop_count, one.from) = (data, bytes, 1, 0);
+        Some(one)
     });
     if let Some(Some(s)) = start {
         s.start(h);
@@ -1046,12 +1152,16 @@ fn load_sample_buffer(c: &mut Cpu) -> u32 {
 }
 
 /// AIL_sample_buffer_info(S, &pos0, &len0, &pos1, &len1): how far each buffer has played
-/// (not tracked: a queued buffer counts as not started, the others as empty).
+/// (not tracked: a queued buffer counts as not started, the others as empty). The original
+/// answers 1 while the sample has run dry (mss32.dll 0x21114250, +40h). Not so here: Bink then
+/// puts up to 750 ms of silence in and holds the film, and we run dry sooner than the original,
+/// which mixes some 60 ms ahead. On a busy machine a short break became 0.6 s, several times
+/// in a film.
 fn sample_buffer_info(c: &mut Cpu) -> u32 {
     let h = arg(c, 0);
     let queued = with_sample(h, |s| {
-        played(h, s);
-        s.queued.clone()
+        s.played(h);
+        s.stream.queued.clone()
     })
     .unwrap_or_default();
     let m = mem();
@@ -1377,6 +1487,8 @@ mod tests {
     /// The limiter's delay of what is mixed (`dsound::LOOKAHEAD`) at `RATE`.
     const LATE: usize = 44;
     const RATE: u32 = 22050;
+    /// The tests that play share the one mixer: one at a time.
+    static MIXER: Mutex<()> = Mutex::new(());
 
     /// A RIFF/WAVE file in guest memory: 8-bit unsigned mono PCM at `RATE`.
     fn wave_8bit(data: &[u8]) -> u32 {
@@ -1413,6 +1525,7 @@ mod tests {
     /// buffer played right after the first.
     #[test]
     fn samples_into_the_mixer() {
+        let _one = MIXER.lock().unwrap_or_else(|e| e.into_inner());
         super::super::reserve_memory();
         let m = mem();
         let mut c = Cpu::new(m);
@@ -1500,6 +1613,88 @@ mod tests {
         assert!(out[LATE + 50..].iter().all(|f| near(f[1], -0.5)), "no gap between the buffers");
         // the first is played: it can be filled again
         assert_eq!(call(sample_buffer_ready, &[s]), 0);
+        call(release_sample_handle, &[s]);
+    }
+
+    /// A stream as Bink plays it, against mss32.dll 6: each buffer is asked for once, one that
+    /// comes late is waited for, and a load of 0 bytes ends the stream.
+    #[test]
+    fn a_stream_ends_with_a_load_of_0_bytes() {
+        let _one = MIXER.lock().unwrap_or_else(|e| e.into_inner());
+        const NONE: u32 = u32::MAX;
+        super::super::reserve_memory();
+        let m = mem();
+        let mut c = Cpu::new(m);
+        c.r[recomp::rt::ESP] = alloc(0x40);
+        let mut call = |f: fn(&mut Cpu) -> u32, args: &[u32]| {
+            for (k, &a) in args.iter().enumerate() {
+                m.wr32(c.r[recomp::rt::ESP] + 4 + 4 * k as u32, a);
+            }
+            f(&mut c)
+        };
+        let mix = |n| super::super::dsound::mix_now(n, RATE);
+        let data = alloc(100);
+        m.slice(data, 100).fill(0x40);
+
+        // the end in either buffer (buffers 0 and 1 full, or 0, 1 and 0 again)
+        for end in [0, 1] {
+            let s = call(allocate_sample_handle, &[0]);
+            call(set_sample_type, &[s, 0, DIG_PCM_SIGN]);
+            let load = |n: u32, bytes: u32| [s, n, if bytes == 0 { 0 } else { data }, bytes];
+            assert_eq!(call(sample_buffer_ready, &[s]), 0);
+            call(load_sample_buffer, &load(0, 100));
+            assert_eq!(call(sample_buffer_ready, &[s]), 1);
+            assert_eq!(call(sample_buffer_ready, &[s]), NONE, "given out once");
+            call(load_sample_buffer, &load(1, 100));
+            assert_eq!(call(sample_buffer_ready, &[s]), NONE, "both are full");
+            mix(150);
+            assert_eq!(call(sample_buffer_ready, &[s]), 0);
+            if end == 1 {
+                call(load_sample_buffer, &load(0, 100));
+                assert_eq!(call(sample_buffer_ready, &[s]), NONE);
+                mix(100);
+                assert_eq!(call(sample_buffer_ready, &[s]), 1);
+            }
+            call(load_sample_buffer, &load(end, 0));
+            assert_eq!(call(sample_buffer_ready, &[s]), NONE);
+            assert_eq!(call(sample_status, &[s]), SMP_PLAYING, "the last buffer still plays");
+            mix(100);
+            assert_eq!(call(sample_status, &[s]), SMP_DONE);
+            assert_eq!(call(sample_buffer_ready, &[s]), NONE, "over");
+            // AIL_init_sample: a new stream
+            call(init_sample, &[s]);
+            assert_eq!(call(sample_buffer_ready, &[s]), 0);
+            call(release_sample_handle, &[s]);
+        }
+
+        // too late with a buffer: the sample waits for it and goes on, then ends
+        let s = call(allocate_sample_handle, &[0]);
+        call(set_sample_type, &[s, 0, DIG_PCM_SIGN]);
+        assert_eq!(call(sample_buffer_ready, &[s]), 0);
+        call(load_sample_buffer, &[s, 0, data, 100]);
+        assert_eq!(call(sample_buffer_ready, &[s]), 1);
+        mix(LATE + 200);
+        assert_eq!(call(sample_status, &[s]), SMP_PLAYING, "waits");
+        // stopped and resumed meanwhile: the old buffer is not heard again
+        call(stop_sample, &[s]);
+        call(resume_sample, &[s]);
+        assert!(mix(50).iter().all(|f| *f == [0.0; 2]));
+        call(load_sample_buffer, &[s, 1, data, 100]);
+        assert_eq!(call(sample_buffer_ready, &[s]), 0);
+        // stopped in the middle: the buffers stay, and it goes on where it was
+        mix(50);
+        call(stop_sample, &[s]);
+        assert_eq!(call(sample_buffer_ready, &[s]), NONE);
+        assert_eq!(call(sample_status, &[s]), SMP_STOPPED);
+        mix(200);
+        call(resume_sample, &[s]);
+        mix(25);
+        assert_eq!(call(sample_status, &[s]), SMP_PLAYING);
+        mix(50);
+        // the end loaded after the last buffer was over
+        call(load_sample_buffer, &[s, 0, 0, 0]);
+        assert_eq!(call(sample_status, &[s]), SMP_DONE);
+        assert_eq!(call(sample_buffer_ready, &[s]), NONE);
         call(release_sample_handle, &[s]);
     }
 

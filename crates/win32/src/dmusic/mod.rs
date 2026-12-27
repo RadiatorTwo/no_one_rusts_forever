@@ -76,12 +76,32 @@ impl Choices {
         self.state = x;
         x
     }
-    fn jitter(&mut self, width: u8) -> i64 {
-        if width == 0 {
-            0
-        } else {
-            (self.next() % (width as u32 + 1)) as i64 - width as i64 / 2
+    fn pick(&mut self, count: usize) -> usize {
+        match self.fixed {
+            Some(index) => index as usize % count,
+            None if count > 1 => self.next() as usize % count,
+            None => 0,
         }
+    }
+    /// `width` values around zero: 11 gives -5 to 5, 10 gives -5 to 4.
+    fn jitter(&mut self, range: u8) -> i64 {
+        match random_width(range) {
+            0 => 0,
+            width => (self.next() % width) as i64 - width as i64 / 2,
+        }
+    }
+}
+
+/// Range bytes up to 190 are the width itself, larger ones grow in steps of
+/// 5, 10 and 50. Above 190 only byte 242 (1000) was measured against
+/// Windows. It is the only one on the disc, and only for durations.
+fn random_width(range: u8) -> u32 {
+    let n = range as u32;
+    match n {
+        0..=190 => n,
+        191..=212 => 190 + 5 * (n - 190),
+        213..=232 => 300 + 10 * (n - 212),
+        _ => 500 + 50 * (n - 232),
     }
 }
 
@@ -117,8 +137,8 @@ impl Curve {
         }
         let x = (elapsed / self.duration as f64).clamp(0., 1.) as f32;
         let t = match self.shape {
-            2 => (100f32.powf(x) - 1.) / 99.,
-            3 => (1. + 99. * x).log10() / 2.,
+            2 => 1. - (10. - 9. * x).log10(),
+            3 => (1. + 9. * x).log10(),
             4 => 0.5 - 0.5 * (std::f32::consts::PI * x).cos(),
             _ => x,
         };
@@ -131,11 +151,12 @@ enum Event {
     Tempo(f64),
     Meter(Meter),
     Band(Download),
-    Map(u32, u32),
     Controller(u32, Curve),
     Note(Note),
 }
 
+/// Events are sorted by time. Pickups lie before zero, and an offset can
+/// put an event past the end.
 pub struct Score {
     id: u64,
     resolution: u32,

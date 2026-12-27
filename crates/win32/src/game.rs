@@ -197,7 +197,9 @@ pub trait Game: Sync {
 
     /// DLLs from the game folder recompiled with the EXE (file name, base): the MFC and C
     /// runtime the game shipped with, its own DLLs. Their exports answer the imports of the EXE
-    /// and of each other; their imports are bound like the EXE's (`platform::module`).
+    /// and of each other; their imports are bound like the EXE's (`platform::module`). Every
+    /// file named must be there: asked after `prepare`, a game leaves out one it can do
+    /// without (a movie player's DLL) when it is missing.
     fn dlls(&self) -> &'static [(&'static str, u32)] {
         &[]
     }

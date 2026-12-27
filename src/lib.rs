@@ -5,7 +5,9 @@ pub mod hooks;
 
 use recomp::smc::SmcSpec;
 use recomp::ver::Version;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use win32::{Game, Identity};
 
 /// The versions of the game's EXE this port knows; the first is the reference version: every
@@ -57,8 +59,9 @@ static ID: Identity = Identity {
         "defaults.cfg",
         "defctrls.cfg",
     ],
-    // other files kept in the game folder: the game's DLLs taken out of NOLF2.REZ (`rez_dlls`)
-    game_files: &["cshell.dll", "cres.dll", "object.lto", "sres.dll"],
+    // other files kept in the game folder: the game's DLLs taken out of NOLF2.REZ (`rez_dlls`),
+    // the movie player's (`bink`)
+    game_files: &["cshell.dll", "cres.dll", "object.lto", "sres.dll", BINK],
     // a file in the CD's video folder, if the game has videos there
     video_marker: None,
     // the game is on its CD only inside InstallShield cabinets (data1.cab): the file groups
@@ -88,28 +91,9 @@ fn rez_dlls(game_dir: &Path) -> Result<(), String> {
         return Ok(());
     }
     let (disc, path) = REZ[1];
-    let label = ID.editions[0].discs[disc];
-    let image = win32::setup::disc_images()
-        .get(disc)
-        .cloned()
-        .flatten()
-        .ok_or_else(|| {
-            format!(
-                "The image of CD 2 ({label}) was not found. It holds the game's own \
-                 program files. Put it next to the image of CD 1 and start again."
-            )
-        })?;
+    let (file, image) = on_disc(disc, path)?;
     let fail = |e: std::io::Error| format!("Cannot read {path} on {}: {e}", image.display());
-    let track = win32::setup::data_track(&image);
-    let mut iso = win32::iso::Iso::open(&track)
-        .ok_or_else(|| format!("{} is not a CD image", image.display()))?;
-    let mut at = iso.root();
-    for part in path.split('/') {
-        at = iso
-            .get(&at, part)
-            .ok_or_else(|| format!("{} holds no {path}: is it CD 2?", image.display()))?;
-    }
-    let mut rez = win32::rez::Rez::open(iso.open_file(&at).map_err(fail)?).map_err(fail)?;
+    let mut rez = win32::rez::Rez::open(file).map_err(fail)?;
     eprintln!("setup: taking the game's DLLs from {path} on {}", image.display());
     for name in REZ_DLLS {
         let f = rez
@@ -117,12 +101,87 @@ fn rez_dlls(game_dir: &Path) -> Result<(), String> {
             .cloned()
             .ok_or_else(|| format!("{path} on {} holds no {name}", image.display()))?;
         let bytes = rez.read(&f).map_err(fail)?;
-        let part = game_dir.join(format!("{name}.part"));
-        std::fs::write(&part, bytes)
-            .and_then(|()| std::fs::rename(&part, game_dir.join(name)))
-            .map_err(|e| format!("{}: {e}", game_dir.join(name).display()))?;
+        put_file(game_dir, name, &bytes)?;
     }
     Ok(())
+}
+
+/// The file `path` in the image of CD `disc`, and that image.
+fn on_disc(disc: usize, path: &str) -> Result<(win32::iso::IsoFile, PathBuf), String> {
+    let (n, label) = (disc + 1, ID.editions[0].discs[disc]);
+    let image = win32::setup::disc_images()
+        .get(disc)
+        .cloned()
+        .flatten()
+        .ok_or_else(|| {
+            format!(
+                "The image of CD {n} ({label}) was not found. It holds {path}, a part of the \
+                 game. Put it next to the image of the other CD and start again."
+            )
+        })?;
+    let track = win32::setup::data_track(&image);
+    let mut iso = win32::iso::Iso::open(&track)
+        .ok_or_else(|| format!("{} is not a CD image", image.display()))?;
+    let mut at = iso.root();
+    for part in path.split('/') {
+        at = iso
+            .get(&at, part)
+            .ok_or_else(|| format!("{} holds no {path}: is it CD {n}?", image.display()))?;
+    }
+    let file = iso
+        .open_file(&at)
+        .map_err(|e| format!("Cannot read {path} on {}: {e}", image.display()))?;
+    Ok((file, image))
+}
+
+/// Write a file into the game folder, under another name until it is whole.
+fn put_file(game_dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let to = game_dir.join(name);
+    let part = game_dir.join(format!("{name}.part"));
+    std::fs::write(&part, bytes)
+        .and_then(|()| std::fs::rename(&part, &to))
+        .map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// The player of the logo films (CD 1, `MOVIES`), compiled with the engine, which loads it by
+/// name and does without the films when it cannot.
+const BINK: &str = "binkw32.dll";
+/// where CD 1 has it, and the films
+const BINK_ON_DISC: (usize, &str) = (0, "Game/binkw32.dll");
+const MOVIES: (usize, &str) = (0, "Movies");
+/// The one on the CD. Another file is not loaded: nobody has tried whether it compiles.
+static BINK_VERSIONS: [Version; 1] = [Version {
+    sha256: "6b33d3f6a522f08be15bf57a9af39aa6bcaaea3233e37b8dd66447a8f8871b59",
+    name: "US",
+    map: None,
+}];
+/// Whether the game folder has it (`prepare`; `dlls` names it only then).
+static HAS_BINK: AtomicBool = AtomicBool::new(false);
+
+/// Take `BINK` from CD 1 if the game folder lacks it (one set up before the port played the
+/// films, too). Whether it is there now, and is the known one.
+fn bink(game_dir: &Path) -> Result<bool, String> {
+    let known = |data: &[u8]| recomp::ver::of_exe(&BINK_VERSIONS, data).is_some();
+    let file = game_dir.join(BINK);
+    if !file.is_file() {
+        let (disc, path) = BINK_ON_DISC;
+        let (mut from, image) = on_disc(disc, path)?;
+        let mut bytes = Vec::new();
+        from.read_to_end(&mut bytes)
+            .map_err(|e| format!("Cannot read {path} on {}: {e}", image.display()))?;
+        if !known(&bytes) {
+            return Err(format!("{path} on {} is not the known one", image.display()));
+        }
+        eprintln!("setup: taking {path} from {}", image.display());
+        put_file(game_dir, BINK, &bytes)?;
+        return Ok(true);
+    }
+    let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    if known(&bytes) {
+        Ok(true)
+    } else {
+        Err(format!("{} is not the one of CD 1", file.display()))
+    }
 }
 
 // FontData.fnt is generated by cshell. In the 1.01 cache, a 555 display splits
@@ -192,6 +251,12 @@ impl Game for MyGame {
 
     fn prepare(&self, game_dir: &Path) -> Result<(), String> {
         rez_dlls(game_dir)?;
+        // without it the game starts all the same, only without the films
+        let bink = bink(game_dir).unwrap_or_else(|e| {
+            eprintln!("setup: no logo films: {e}");
+            false
+        });
+        HAS_BINK.store(bink, Ordering::Relaxed);
         refresh_font_cache(game_dir).map_err(|e| format!("FontData.fnt: {e}"))
     }
 
@@ -218,7 +283,7 @@ impl Game for MyGame {
     fn dlls(&self) -> &'static [(&'static str, u32)] {
         // the engine's parts and the game's own code (`REZ_DLLS`). Each wants 0x10000000,
         // inside our heap: they go above it, by their relocations
-        &[
+        const DLLS: &[(&str, u32)] = &[
             ("ltmsg.dll", 0x5000_0000),
             ("d3d.ren", 0x5010_0000),
             ("server.dll", 0x5020_0000),
@@ -226,7 +291,14 @@ impl Game for MyGame {
             ("sres.dll", 0x5040_0000),
             ("cshell.dll", 0x5100_0000),
             ("object.lto", 0x5200_0000),
-        ]
+            // the last: left out when the player's files lack it
+            (BINK, 0x5300_0000),
+        ];
+        if HAS_BINK.load(Ordering::Relaxed) {
+            DLLS
+        } else {
+            &DLLS[..DLLS.len() - 1]
+        }
     }
 
     fn d3d_pixel_shift(&self) -> f32 {
@@ -240,12 +312,20 @@ impl Game for MyGame {
             .iter()
             .map(|(_, p)| format!(" -rez {}", p.rsplit('/').next().unwrap()))
             .collect();
-        format!("{} -windowtitle \"{}\"{rez}", ID.exe, ID.title)
+        // --no-video: the game's own switch (cshell.dll 0x10035c80); it is not saved
+        let films = if win32::platform::dshow::no_video() {
+            " +DisableMovies 1"
+        } else {
+            ""
+        };
+        format!("{} -windowtitle \"{}\"{rez}{films}", ID.exe, ID.title)
     }
 
     fn mounts(&self) -> Vec<win32::platform::vfs::Mount> {
-        // the .REZ files stay in the CD images; the installer put them next to the engine
+        // the .REZ files and the films stay in the CD images; the engine looks for them next to
+        // itself (the installer put the .REZ files there)
         REZ.iter()
+            .chain([&MOVIES])
             .map(|&(disc, path)| win32::platform::vfs::Mount {
                 guest: format!("{}\\{}", ID.install_dir, path.rsplit('/').next().unwrap()),
                 to: win32::platform::vfs::Target::Disc(disc, path),
@@ -280,6 +360,27 @@ fn only_the_split_number_font_cache_is_stale() {
     data[272] = 17;
     data[276] = 34;
     assert!(!split_number_font(&data));
+}
+
+#[test]
+fn the_movie_player_is_compiled_only_when_it_is_there() {
+    let has = |b| {
+        HAS_BINK.store(b, Ordering::Relaxed);
+        let names: Vec<_> = GAME.dlls().iter().map(|d| d.0).collect();
+        (names.len(), names.contains(&BINK))
+    };
+    let (without, with) = (has(false), has(true));
+    HAS_BINK.store(false, Ordering::Relaxed);
+    assert_eq!(without, (7, false));
+    assert_eq!(with, (8, true));
+
+    // a file that is not the CD's stays as it is and is not loaded
+    let dir = std::env::temp_dir().join(format!("nolf_bink_test_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join(BINK), b"MZ").unwrap();
+    assert!(bink(&dir).is_err());
+    assert_eq!(std::fs::read(dir.join(BINK)).unwrap(), b"MZ");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

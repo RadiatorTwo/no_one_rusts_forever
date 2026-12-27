@@ -22,9 +22,13 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
   looking, the Escape menu, shooting and weapon change (scripted input and screenshots,
   2026-12-26). The start: cutscenes, then the first person view in UNITY's hall. Open: the
   level was not played through, and nobody has tried a real keyboard and mouse.
-- [ ] sound, music, videos: speech and effects play (2026-12-26); DirectMusic starts in the
-  main menu, corrections open; Bink still missing.
-- [ ] saving and loading
+- [ ] sound, music, videos: speech and effects play (2026-12-26); DirectMusic plays in
+  the menu and the first mission (2026-12-27), not yet judged by ear; the three
+  Bink logo films play in full and can be skipped (2026-12-27), not judged by ear either.
+- [ ] saving and loading: works for the autosave, F6/F9, slots, after a restart, Continue,
+  after death and with a save of an older build (2026-12-27). Overwriting an occupied slot and
+  F9 without a quick save were tried by QA on 2026-12-27 and are right. Still untried: equipment
+  carried over a level change, Linux.
 - [ ] the whole game played through
 
 ## 4. Port
@@ -118,7 +122,8 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
 - `--input` counts from the program's start, and every new build compiles for 15 to 18 s
   first: clicks before about 30 s hit the start pictures. Clicks at 30, 36 and 42 s go
   Single player, New Game, Easy and end at "Select mission".
-- Speed in the menus: 180 to 235 pictures a second (window 1280x960, nothing tuned).
+- Speed in the menus: 180 to 235 pictures a second (window 1280x960, the game at 640x480,
+  nothing tuned).
 - Added for this: Miles' 3D listener (`miles::Listener`: place and direction, samples heard
   from there), AIL_set_3D_sample_info, AIL_decompress_ADPCM, the clock and the getters;
   filters, reverb, rooms and streams answer without doing anything (AIL_open_stream: 0).
@@ -127,14 +132,15 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
   GetKeyboardLayout, MapVirtualKeyExA, MapWindowPoints; gdi32 Set/GetTextCharacterExtra
   (no spacing kept). `--trace-api=Window,Cursor` logs only imports with these parts in their
   name (all of them slowed the game too much to reach the menu).
-- Open: Binkw32.dll (LoadLibraryA fails, no logo videos), winsock #4 #6 #18 #21 #151.
+- Open: winsock #4 #6 #18 #21 #151.
   DirectMusic: see "Go on here" and the state section below.
 
 ### The first mission (2026-12-26)
 
 - The way there by script: `--input="30000:click@87,162 34000:click@87,162 38000:click@75,162
   42000:click@90,157 46000:click@588,445 51000:click@510,437 64000:Space"` (after a new build;
-  16 s earlier when the code is compiled already). Space skips a cutscene, Escape opens the
+  16 s earlier when the code is compiled already). These times need `--no-video` since the logo
+  films play ("The logo films"). Space skips a cutscene, Escape opens the
   game's menu.
 - White figures, wrong textures on the walls, 50 fps: most textures are DXT1/3/5. d3d.ren makes
   a system memory surface with the FourCC (DDPF_RGB left set beside it), compares dwLinearSize
@@ -149,8 +155,7 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
   keeps the user data (0x21113980). Now so in `miles.rs`. Checked with `--audio-out` (levels of
   menu, briefing, cutscene), not by ear.
 
-Go on here: the state at the stop is in "### State at the stop (2026-12-26, late evening)"
-below. Start there.
+Go on here: "### State at the stop (2026-12-28)" below. Start there.
 
 - [x] The keyboard does nothing in the mission: fixed. Cause: the engine applies each
   `rangebind` of autoexec.cfg by IDirectInputDevice::EnumObjects (from 0x4386ba), and we
@@ -164,11 +169,55 @@ below. Start there.
 - [x] Shared Direct3D device state fixes the intermittent loss of fog. See item 1 below.
 - [ ] AIL_open_stream (0: not opened), 3D samples' resume and offset: made, not seen used.
 
-### State at the stop (2026-12-26, late evening)
+### State at the stop (2026-12-28)
 
-Everything since commit fb29908 is uncommitted in the working tree. Also fixed:
-`crates/recomp/tests/catch.rs` failed in the debug profile (now `wrapping_sub`).
-Work in this order:
+Stopped by the user in the middle of the work. Checked by QA: fog, ammunition counter, direct
+DXT textures and smoothing (commit dc52333), the first shot's flash, local time, saving. Not
+finished, in this order:
+
+1. **DirectMusic's memory.** QA measured about 370 MB more with every entry into the mission
+   (private MB with music 842 menu, 1440, 1915; with `DisableMusic` 470, 714, 815), freed only at
+   the exit. `platform/dmusic.rs` now shares parsed banks, styles and files by a hash of their
+   contents (`CACHE`). **Not measured yet**, the developer was interrupted. To do: menu and at
+   least 4 entries in one process, with and without music (QA's scripts: `target/dmusic_play/qa`,
+   memon, memoff, again_input.txt); order of the pieces; the note comparison
+   (`target/dmusic_ref/run_new.sh`), not repeated since the changes to Stop and Queue; the
+   playlist table in `docs/DIRECTMUSIC.md`, which is from before the pan correction. Then QA.
+2. **Game speed and animations** (`src/hooks.rs`): done and measured by the developer
+   (`target/pace/final.exe`), QA was interrupted. The right length of the second shot is
+   probably 9.6 s, not 10.1: the old value was taken with animations that ran too slowly.
+3. **Reading the picture back**: pictures checked by QA, all alike. It made the wrong game speed
+   show, so it depends on item 2. The final frame rate on a quiet computer is not measured.
+4. **The logo films freeze under CPU load** (QA: 5 of 20 starts, 6 to 23 s, always with a busy
+   CPU). Cause proven (`target/re_bink`): Bink's clock is timeGetTime; BinkCopyToBuffer
+   (0x10008e19) leaves out every picture once the film is more than two late, and only a
+   reported gap in the sound (0x1000897c) sets the clock anew; our AIL_sample_buffer_info always
+   answers 0. Fix, tried in a probe, not built in: (a) `miles.rs`/`dsound.rs`: answer 1 while the
+   stream is dry and the gaps since the last report add up to 100 ms or more, never after a load
+   of 0 bytes; (b) a hook on lithtech.exe 0x401d30 that sets Bink's no-skip flag 0x80000 in
+   [[this+18h]+20h]. Probe: no freeze, one pause of 0.6 s, before 11 to 14 s.
+5. **VSync and Max FPS** in the F10 menu do nothing: implement `Game::before_flip` in
+   `src/lib.rs` with `frame_limit::pace`. Only the thread that shows the game's pictures may
+   wait, loading and films must not get slower, and measurements need a way to run unlimited.
+6. **Widescreen and high resolution**, not begun; the way is tried in a probe
+   (`target/re_resolution`): the game at height 480 and a width by the window (854 for 16:9, 1138
+   for 21:9; `+screenwidth`/`+screenheight`), drawn by the kit at the window's size, and a hook on
+   the field of view (lithtech.exe 0x411510: 90x78 becomes 106.30x78). The game's own 1920x1080
+   and more run, but stretched and with tiny 2D. To do: black sides beside the scope mask, mouse
+   in the menus, a setting. The dark wedge at the left edge of the hall is the turning UNITY
+   emblem, no fault. The probe's "freezes" were its own time limit (45 runs, none froze).
+7. **The bullet tracer's hard edge** is the original's: cshell.dll 0x100b9313 sets a flag that
+   aligns the ribbon to the camera's up axis. Clearing it and fading the start colour removes
+   the edge (`target/re_resolution/tracer_before_after.png`). Not built in.
+8. Smoother cutscene cameras ("Open" under "Game speed at every frame rate"); then section 4.
+
+For the user to judge: the music (`target/dmusic_play/menu.wav`, `mission.wav`) and the films by
+ear, the mouse cursor in the menu (not visible in screenshots), a real keyboard and mouse.
+
+Learned about working with agents: a task ends with its turn, so runs left in the background are
+lost; a new EXE compiles 15 to 30 s first, which a time limit must allow for.
+
+### Worked through (items of 2026-12-26)
 
 1. **Snow scene fog (2026-12-27).** Originally missing in 4 of 12 runs. cshell.dll takes
    FogEnable from the world at load (0x1007a180 -> 0x1007a5d0). Its loading screen draws on
@@ -185,27 +234,33 @@ Work in this order:
    for the centered 640x480 menu. Omit Space to stay in the snow scene.
    Both release runs showed fog (`target/fogfix/fixed1-044964.png` and
    `target/fogfix/fixed2-044436.png`). Commands are in `target/fogfix/runs.txt`.
-   The independent eight-run check and frame rate comparison are still pending.
+   QA: fog in 12 of 12 runs. The shared state costs no measurable frame rate.
 
 2. **DirectMusic.** The sequencer (`crates/win32/src/dmusic`) loads all 388 segments (381
-   audible, 7 silent and meant to be). The COM objects (`crates/win32/src/platform/dmusic.rs`,
-   hooked into `dshow.rs` and `dsound.rs`) are written; the developer was cut off by a usage
-   limit before testing. Seen in one run: the menu's playlist starts in the right order
-   (Silence, MedIntro, Med1, Med2 queued), and MedIntro and Med1 join on the same frame.
-   Not verified: the rest of the playlist, the change into a mission, the exit, the sound
-   itself. Open:
-   - (a) of the findings of the comparison with real DirectMusic (`docs/DIRECTMUSIC.md`,
-     section "Compared with real DirectMusic") only stopping and queueing are left: 1, 2, 15
-     and 17. The engine's others are corrected (2026-12-27): all 46,544 notes without random
-     ranges match (501 did not), the densest second costs about 11.5 ms CPU instead of 100.
-     Not yet heard in the game;
-   - (b) the test `platform::dmusic::tests::nested_load_and_player_lifetimes` fails: about
-     line 1060 it asks for bank(8, false), a loop longer than the 4-sample test wave;
-   - (c) `platform/dmusic.rs` indexes its tables with pointers from the guest and with
-     instance ids: answer an error instead of a panic;
-   - (d) QA in the game: playlist over 120 s with `--audio-out`; the way into the mission
-     twice; "objects remaining" at the exit; frame rate with and without music
-     (`MusicEnable 0`).
+   audible, 7 silent and meant to be). The COM objects are in
+   `crates/win32/src/platform/dmusic.rs`, hooked into `dshow.rs` and `dsound.rs`.
+   Done (2026-12-27):
+   - All findings of the comparison with real DirectMusic (`docs/DIRECTMUSIC.md`, section
+     "Compared with real DirectMusic") are corrected, each with a synthetic test. All 46,544
+     notes without random ranges matched after the sequencer's part (not run again after the
+     changes to stopping and queueing). The densest second costs about 12 ms CPU instead of 100.
+   - A DLS loop longer than its wave was refused by our loader. Windows' synthesizer plays it
+     (measured, `target/dmusic_play/probe/loop.cpp`), now ours does too.
+   - Unknown, null and released objects answer an HRESULT. The tables are never indexed with a
+     value from the guest, and no lock is held over a call into the guest (tested).
+   - In the game (`target/dmusic_play/logs/`, cmd.txt has the command lines): the menu's
+     playlist ran 145 s through its whole order and round again, every end and next start on the
+     same frame, no silence between, nothing clipped (peak -5.6 dBFS). Once into the first
+     mission: the music changes from the menu to the cutscenes' level and to the hall, queued
+     segments are aborted at a change. Both runs ended with exit code 0.
+   - "objects remaining" at CloseDown (49 after the menu, 291 after the mission) are no leak:
+     the game's own loader keeps every segment and style until its destructor (0x4436c0), which
+     runs after CloseDown. Counted with a temporary build in two shorter runs: 0 at the end.
+   Open:
+   - nobody has listened to it; an independent check (QA) with the way into the mission twice;
+   - frame rate with and without music (`"DisableMusic" "1"` in autoexec.cfg switches it off;
+     `MusicEnable 0` does not, the game writes 1 back);
+   - reverb, and the points under "Open" and "not copied" in `docs/DIRECTMUSIC.md`.
    The comparison's programs and logs are in `target/dmusic_ref` (git-ignored, with extracted
    music: never commit).
 
@@ -266,10 +321,34 @@ Work in this order:
    (`off-*` with native S3TC, `colors-*` with the final filter). No obvious loss of
    edges or small details. Subtle colour grain within the cutoff can be softened.
 
-5. **Seen, not judged** for want of a reference: the column of weapon icons stays at the right
-   edge; no muzzle flash seen on the revolver; E at a door gives a sound and no visible change.
+5. **Play in the first mission, judged (2026-12-27).** All as in the original, by the code
+   and by runs (`target/re_play/`: runs.txt, pictures; with extracted data, never commit):
+   - Ammunition: the cheat `mpkingoftehmonstars` also sets infinite ammunition ([0x1011aca4]
+     in cshell.dll, [0x101d0434] in object.lto). The counter shows the total minus the
+     magazine, so only the way it is split changes. With both flags cleared the total falls
+     normally (measured).
+   - The column of weapon icons is the permanent display of the hotkeys (cshell.dll
+     0x100a2220, 0x100a2470), hidden only by a BindingIconAlpha below 0.1.
+   - The muzzle flash is drawn for one frame (0.0075 s in the game's data). Screenshots at
+     long intervals miss it.
+   - The door is painted level geometry without a Door object. E plays its surface's sound,
+     Locked.wav (object.lto 0x100fdf90). Real doors (Door55, Door56) open.
 
-6. After that: saving and loading, Bink, high resolution (sections 3 and 4).
+   **Fixed, better than the original: the first shot had no flash.** The game draws the frame
+   (cshell.dll 0x10072f80 -> 0x1007a900 -> lithtech.exe 0x408c50) before the engine updates
+   the particle systems (0x415bd0). d3d.ren (0x100508b0) culled the flash by the centre of the
+   place where it was made: flash at (2.4,-2.8,14.0), centre at (800.2,92.8,-1659.8). The hook
+   on cshell.dll 0x100cbd20 (`update_muzzle_flash`) calls the engine's own 0x45ad40 for the
+   flash's particle system once it is placed. That computes only its cull centre and radius.
+   The engine reads neither to link the object, and the call that places it links it already.
+   Pictures of every frame around three shots: `target/flash/sheet.png` (runs.txt, run.py,
+   sheet.py). Before, shot 1 has none; now it has. Shots 2 and 3 have it in both, with the
+   same centre and radius. Checked with the revolver only.
+
+   **Open:** the bullet's tracer has a hard vertical edge near the gun (third row of
+   `target/re_play/flashA.png`). Not judged: it needs the vertices of its draw call.
+
+6. After that: the rest of saving and loading, high resolution (sections 3 and 4).
 
 Also learned:
 
@@ -279,7 +358,183 @@ Also learned:
   after T) does.
 - Screenshots must go to `target/` inside the project, so that agents may open them.
 
+### Reading the picture back (2026-12-27)
+
+- What it was: at 1280x960 the menu copied the whole picture (4.9 MB as RGBA) twice from GL
+  into the DirectDraw surface and twice back in every frame, the mission once each way. Two
+  callers (d3d.ren's addresses by its own base 0x10000000):
+  - 0x100263c5, every frame: Blt with DDBLT_COLORFILL over the whole back buffer. The old
+    picture was read back only to be overwritten.
+  - 0x10036a16, menus and loading screen: Lock of the whole back buffer with DDLOCK_WAIT
+    only, from lithtech.exe 0x40e946. That is the engine's FillRect 0x40e800 (surface,
+    rectangle, colour; client interface +0x1cc, called by cshell.dll 0x10001b43 ff.): it
+    locks all of the screen, fills one rectangle (0x45d390) and unlocks.
+- Now (`d3d.rs`, `ddraw.rs`): a fill of all of the target drops the picture (`discard`) and
+  is repeated by GL; so are fills and blits (colour key, stretched) onto a target that is in
+  step, where a framebuffer pixel is a pixel of the game (`repeat_fill`, `repeat_blit`). The
+  surface's own pixels are still written at once, so other threads see them. In 565 a fill
+  of a part stays on the GPU, and the first small Lock of a picture moves only its rectangle.
+  The 555/565 conversions are row loops without divisions. 555 targets keep their old way
+  for partial fills and Locks.
+- Counted with `--readback-log` (new: every 2 s, reads and loads a flip with the game's
+  address): menu 2 reads + 2 loads -> 1 + 1; mission 1 + 1 -> 0; start pictures 1 read + 2
+  loads -> 0.
+- Left: the menu's Lock (1 read, 1 load a frame). DirectDraw cannot know that the game only
+  writes, and only one rectangle. **Next step:** a hook on 0x40e800 in `src/hooks.rs` that,
+  for the screen (surface 0x4ae0a0), fills by GL (`d3d::fill`). A start picture in a window
+  larger than the game's picture, or at 640x480, still loads once a frame.
+- The 180 to 235 pictures a second of 2026-12-26 were at 640x480 (`target/dis/
+  autoexec_before.cfg`; since then the config says 1280x960). The same EXE from before this
+  change made 201 to 249 in the menu at 640x480 and 37 to 40 at 1280x960: nothing had got
+  slower.
+- Provisional times (other agents were compiling): menu at 1280x960 25 ms -> 6.5 ms,
+  snow scene and hall 16 to 17 ms -> 4 to 5.4 ms; menu at 640x480 4 to 5 ms -> 0.6 ms. The
+  final numbers are a separate task.
+- Pictures before and after (`target/readback/`: runs.txt, sheet.png, pairs.py): start
+  pictures, loading screen and the second cutscene identical in every pixel; in menus,
+  briefing, snow, hall, counter and Escape menu only what moves differs.
+- Tests in `d3d.rs` draw with a GL context of their own on a hidden window (Windows; they
+  say so and pass where there is no OpenGL 3.3).
+
+### Game speed at every frame rate (2026-12-27)
+
+- What it was: cutscenes ran 2 to 2.7 times too fast at high frame rates. lithtech.exe's server
+  update (0x471630, once a client frame) takes no step below 0.01 s (0x471782-0x4717ba). Above
+  100 pictures a second its game time runs at about fps/100. Cutscene cameras, characters, server
+  physics and animations follow it; the client and the player use real time. The original does
+  the same; it had shown up only since the read-backs are gone.
+- Now (`src/hooks.rs`): `server_update` leaves the server alone until 10 ms have passed. The
+  client draws on, so there is no limit on the frame rate. A smaller step instead is no way out:
+  with 1 ms the characters walk at 24 instead of 59 units/s (`target/re_pace`, run t0).
+- A second fault of the original found on the way: client animations are moved by whole
+  milliseconds, cut off (0x415d27, 0x415e67, 0x415f3c). 3 ms in f32 seconds counts as 2, so they
+  ran 6 % slower at 120 and 11 % slower at 226 pictures a second. `update_client_world` gives each
+  frame the milliseconds its clock went on.
+- Not possible to keep: a picture between two server steps shows the cutscene camera where it
+  was, so cutscenes move at 70 to 100 steps a second at any higher frame rate. Smoothing only the
+  camera would make the characters it follows jitter against it.
+- The hooks work only from the engine's own times and keep nothing between frames, so
+  recordings and savestates need nothing new. The same scripted input (as a recording is played)
+  ended at the same distance walked to 0.6 % in 3 runs; no real recording was replayed.
+- Measured in `target/pace/` (scripts, runs.txt, pictures; never commit), before = `target/readback/after.exe`:
+
+  | | right | before | now |
+  |---|---|---|---|
+  | shots 1280x960, ms (4 runs) | 5797 / 10105 / 3002 | 2089 / 4825 / 660 (QA) | 6013-6022 / 9779-9815 / 2988-2996 |
+  | shots 640x480, ms (5 runs) | same | 2382 / 4910 / 677 (`re_pace`, cnew) | 6012-6048 / 9767-9827 / 2986-2996 |
+  | shots at 40 fps, ms | same | | 6029 / 9768 / 2994 |
+
+  | in the hall | before, 117-123 fps | now, 128-183 fps | now, 40 fps |
+  |---|---|---|---|
+  | server time / real time | 1.23-1.33 | 1.00-1.02 | 1.00 |
+  | walking, units/s | 288 | 284-288 | 297-299 |
+  | jump, height and time | 77.1, 0.54 s | 76.5-76.8, 0.54 s | 79.2, 0.51-0.52 s |
+  | client animations / real time | 0.94 | 1.00-1.01 | 1.00 |
+  | characters walking, units/s | 72.7 | 59.4-59.6 | 59.3-59.4 |
+  | ms a shot, ms to reload (one run each) | 225, 2046 | 204, 1836 | 213, 1872 |
+
+  Fade in of the bathroom scene (10 to 90 %) 2127 ms at full speed, 2058 at 40 fps (a picture
+  every 75 ms). Restaurant, speech recorded: the subtitles stand for the same time to 60 ms at
+  both rates (the first line, over the fading place name, to 330 ms), start 0.2 to 0.3 s later at
+  40 fps, the voices 0.15 s later. Before, that dialogue came about 35 s too early.
+- Frame rate at 1280x960, old and new side by side while other agents ran games (compare only
+  with each other): menu 106 -> 104, snow scene 139 -> 155, hall 185 -> 205 fps; longest frame in
+  the hall 27.5 -> 23.3 ms. On a quiet computer: not measured.
+- The rest of the animations (2026-12-28). The engine cuts a step to whole milliseconds in seven
+  places (0x415b83, 0x415c1c, 0x415d2d, 0x415e6d, 0x415f42, 0x44fdc7, 0x466c5e). Now all are right:
+  - world textures: `update_client_world` also corrects the shell's server step (+1Ch), by the
+    server time beside it (+18h), which is exactly the server's game time (checked every frame);
+  - server models: `update_server_sounds` (0x471480, the first call of a step) corrects the step
+    S+6B0h by the game time S+6CCh. That already holds the 10 ms minimum and the 200 ms limit,
+    and nothing for a skipped update. Unit test over 0 to 4 hours, 4 to 1000 pictures a second;
+  - models the game moves itself: `update_model` (0x44fdb0). Only the loading screen's were seen.
+    It gets no clock, only the seconds, so they are rounded to the nearest millisecond.
+
+  Animation time / real time, saved game in the hall, exact frame rates, the world not drawn
+  (`target/pace/anim.sh`, never commit). Before: 1 run (and the Reverse Engineer's 2); now: 2 runs,
+  equal to 0.001 except the menu:
+
+  | pictures a second | 60 | 120 | 240 | unlimited (about 1500) |
+  |---|---|---|---|---|
+  | server models, before -> now | 0.969 -> 1.000 | 0.964 -> 1.000 | 0.967 -> 1.000 | 0.952 -> 1.000 |
+  | world textures, before -> now | 0.959 -> 1.000 | 0.954 -> 1.000 | 0.976 -> 1.000 | 0.938 -> 1.000 |
+  | client models and sprites | 1.000 | 1.000 | 1.000 | 1.000 |
+  | menu models and sprites | 1.001 | 1.000-1.002 | 0.999-1.000 | 1.000-1.001 |
+  | loading screen's models, now | 1.000 | 1.000 | 1.000 | 1.000 |
+  | ms a shot, gun 2 | 214-217 | 207-208 | 204 | 201 |
+  | ms a shot, gun 4 | 315 | 307-308 | 303 | 301 |
+  | reload gun 2 (1633 ms long) | 1650 | 1637 | 1634-1638 | 1634 |
+  | reload gun 4 (1800 ms long) | 1817 | 1809 | 1804-1805 | 1803-1804 |
+
+  The part of a frame more per shot and reload is the original's own end of an animation.
+  The real EXE, drawn, 231 pictures a second: server animations 0.999 (before 0.974).
+- Shots of the second cutscene now (`cutp.sh`, 640x480, 2 valid runs each at 60, 120, 240 and
+  unlimited): 6010-6032 / 9610-9630 / 2987-2998 ms. The second one was 9767-9827 before: it waits
+  for a server animation, which no longer runs late (the Reverse Engineer's build: 9926 without,
+  9779 with the correction). It is now the same at every frame rate, 4.7 to 4.9 % below the 10105
+  given as right. That is the length with the slow animations (10126 in his run at 60).
+- Four drawn games at once stall this computer (1 s a frame): measure cutscenes two at a time, each
+  with the `compiled.bin` of its own EXE. A run with a stall over 0.2 s does not count.
+- **Open:** with the server's step of 10 ms the cutscene camera moves only about 80 times a second:
+  at 240 pictures a second it stands still in 67 % of the frames (Reverse Engineer). The engine's
+  `Prediction` does not help, the server sends the camera with the teleport flag 0x200 every time.
+  Feasible: an interpolation of our own between two places, with cuts told by the distance (normal
+  steps are at most 0.6 units, cuts at least 288).
+- **Open, before copying to recomp_kit:** `gl_here` in `crates/win32/src/platform/window.rs` keeps
+  only one spare GL context. Several threads that begin to draw while the window's thread waits for
+  them without pumping messages could wait forever. Not seen in this game.
+- Open: walking is 4 to 5 % faster at 40 than at 180 pictures a second, before and after alike
+  (the client's own movement steps). `VSync` and `MaxFps` do nothing in this game: nobody calls
+  `frame_limit::pace`. The speed does not need them; against tearing they would be wanted.
+
+### Saving and loading (2026-12-27)
+
+- Files in `Save`: Save0000.ini (the list: world, title, time), Quick.sav, Reload.sav
+  (autosave), SlotNN.sav, Kpalv.sav (what is kept over a level change), Summary.sav. A saved
+  game is 590 KB to 1.25 MB. Saving takes 0.13 to 0.25 s, the first load about 5 s, later
+  ones about 1 s. Functions: `data/symbols.txt`; runs: `target/re_saves/runs.txt`.
+- After loading the magazine is full, as in the original code. No ammunition is lost.
+- The list showed UTC: we answered UTC for local time and no time zone. Now `TimeZone` in
+  `kernel32.rs` is the one source for GetLocalTime, GetTimeZoneInformation,
+  FileTimeToLocalFileTime and back (today's offset, as in Windows). On Linux it is worked out
+  of localtime_r. The .ini holds UTC (time_t), so older saves show the right time too.
+  Picture: `target/timezone/save_list.png` (runs.txt).
+- `--record` and savestates do not hold the date and time: a replay sees the clock of its own
+  day, as before.
+
+### The logo films (2026-12-27)
+
+- binkw32.dll of CD 1 is compiled along (0x53000000, 659 functions). `prepare` takes it from
+  the CD image into the game folder, for older installations too. It is not in `required`: when
+  it is missing, or is not the CD's (SHA-256), `Game::dlls` leaves it out, the engine's
+  LoadLibraryA fails and the game goes on to the menu. The films stay in the image (mount
+  `Movies`); without them the menu comes as well.
+- `--no-video` adds `+DisableMovies 1` to the engine's command line. It is not saved in
+  autoexec.cfg.
+- **Scripted runs:** with the films the menu comes about 45 s later (first seen at 55.4 s
+  instead of 10.7 s, code compiled already). `--no-video` keeps the times of "The first
+  mission"; without it add 45 s to every time.
+- Miles: at a film's end Bink loads 0 bytes and fills until AIL_sample_buffer_ready says -1
+  (0x1000893a-0x10008ae3). We went on asking for the buffer, so it never left that loop.
+  mss32.dll 6 (0x21114100, 0x21114180, mixer 0x21111be0): ready gives each buffer out once (0,
+  1, then the one that is over when the other begins); a load of 0 bytes marks the end and
+  leaves the status; the sample is done when the buffer before it is over. Without the end
+  loaded it stays "playing" and waits. Now so in `miles.rs` (`Stream`), with a test.
+  Not as there: a buffer loaded without having been asked for is not asked for again.
+- AIL_sample_buffer_info answers 1 in the original when the sample has run dry. Tried and taken
+  back: Bink then adds silence and holds the film. With four games at once that made up to
+  7 breaks of 0.6 s in a run; the probe build, which answers 0, had none at the same load.
+- Checked (`target/bink/`: runs.txt, go.py, pictures; never commit): three runs with all films,
+  in windows of 1280x960 and 1600x1200, sound recorded: no gap of 20 ms or more within a film.
+  Escape, Space and click each skip a film. A new installation, an older one without the DLL, CD 1
+  without the DLL and without Movies all reach the menu or the films. All ended with exit code 0.
+- Open: nobody has listened to the films or compared them with the original on Windows; Linux
+  not tried; the pad's A does not skip (`Game::video_playing`).
+
 ### For recomp_kit (general, made here)
+
+- Miles streams as in mss32.dll 6: the end by a load of 0 bytes, buffers given out once
+  (`Stream` in `miles.rs`), `dshow::no_video` public. Other games' streams were not run with it.
 
 - `Game::ddraw_rgb565` and `Game::d3d_dxt_textures` default to false. DirectDraw
   honours explicit masks, including 555/565 blits at equal depth. GDI surface DCs
@@ -304,5 +559,9 @@ Also learned:
 - `--background`: the window stays hidden until it is placed on its display.
 - Direct3D in `d3d.rs` shares state across threads for the active device, restores defaults
   on creation and snapshots each draw independently of the thread's GL context.
+- Fewer read-backs and loads of a Direct3D target, `--readback-log`, and the GL tests
+  ("Reading the picture back").
+- Local time and the time zone (`TimeZone` in `kernel32.rs`, windows-sys feature
+  Win32_System_Time).
 - When done, DirectMusic.
 - Copying these to recomp_kit needs the user's word.

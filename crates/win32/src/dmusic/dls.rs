@@ -25,9 +25,9 @@ fn sampler(data: &[u8]) -> Result<Sampler> {
     let repeat = match dword(data, 16)? {
         0 => None,
         1 if n >= 20 && n <= data.len() && dword(data, n + 4)? == 0 => {
-            let start = dword(data, n + 8)? as usize;
-            let len = dword(data, n + 12)? as usize;
-            Some((start, start.saturating_add(len)))
+            let start = dword(data, n + 8)?;
+            let end = start.wrapping_add(dword(data, n + 12)?);
+            Some((start as usize, end as usize))
         }
         _ => return Err(Error::other("unsupported DLS loop")),
     };
@@ -37,6 +37,15 @@ fn sampler(data: &[u8]) -> Result<Sampler> {
         gain: db_gain(fixed(data, 8)?),
         repeat,
     })
+}
+
+/// A loop that does not fit its wave of `len` samples. Measured with Windows'
+/// synthesizer: it ends with the wave, a start past the wave is its beginning,
+/// and an empty loop is none. (Windows repeats one sample more when it cuts.)
+fn fit((start, end): (usize, usize), len: usize) -> Option<(usize, usize)> {
+    let start = if start > len { 0 } else { start };
+    let end = end.min(len);
+    (start < end).then_some((start, end))
 }
 
 fn fixed(data: &[u8], at: usize) -> Result<f32> {
@@ -147,6 +156,7 @@ fn articulation(items: &[Chunk<'_>]) -> Result<Art> {
 }
 
 struct Region {
+    overlaps: bool,
     group: u16,
     keys: std::ops::RangeInclusive<u16>,
     velocities: std::ops::RangeInclusive<u16>,
@@ -226,19 +236,15 @@ impl Bank {
                 let &wave = offsets
                     .get(&offset)
                     .ok_or_else(|| Error::other("invalid DLS cue"))?;
-                let settings = fields
+                let mut settings = fields
                     .find(b"wsmp")
                     .map(|s| sampler(s.data))
                     .transpose()?
                     .or(waves[wave].sampler)
                     .ok_or_else(|| Error::other("missing DLS sampler"))?;
-                if settings
-                    .repeat
-                    .is_some_and(|(lo, hi)| lo >= hi || hi > waves[wave].pcm.len())
-                {
-                    return Err(Error::other("loop outside wave"));
-                }
+                settings.repeat = settings.repeat.and_then(|r| fit(r, waves[wave].pcm.len()));
                 regions.push(Region {
+                    overlaps: word(range, 8)? & 1 != 0,
                     group: word(range, 10)?,
                     keys: word(range, 0)?..=word(range, 2)?,
                     velocities: word(range, 4)?..=word(range, 6)?,
@@ -278,13 +284,16 @@ impl Bank {
             owner,
             off,
             channel: n.channel,
+            key: n.key,
             patch,
+            overlaps: r.overlaps,
             group: r.group,
             rate: rate as f32,
             attack: seconds(a.attack + a.velocity_attack * velocity),
             decay: seconds(a.decay + a.key_decay * n.key as f32 / 127.),
             release: seconds(a.release),
             released: None,
+            fade: None,
             volume: s.gain * db_gain(a.velocity_gain * (-velocity.log10() / 2.4).clamp(0., 1.)),
             step: wave.rate as f64 / rate as f64 * (cents / 1200.).exp2(),
             repeat: s.repeat,
@@ -292,16 +301,35 @@ impl Bank {
             art: a,
             pos: 0.,
             age: 0,
+            until: 0,
+            speed: 0.,
+            gain: None,
+            slope: [0.; 2],
         })
     }
 }
+
+/// Controllers and envelopes are evaluated at this distance, on frames that do
+/// not depend on the caller's blocks. The gain runs in a line between them.
+const CONTROL: u64 = 32;
+
+/// How long a voice without a release, or one that is cut, fades in seconds.
+/// The real synthesizer fades over one block of its mixer: 20 ms when it was
+/// asked for 20 ms at a time, 4.5 ms for 4.5 ms. [H] 20 ms while it plays.
+const FADE: f32 = 0.02;
+
+/// Measured: 6 dB above the pan law, and each side of a voice stops at 0 dB.
+const BOOST: f32 = 1.9952623;
+const PAN_FLOOR: f32 = 0.0559; // -25.05 dB
 
 #[derive(Clone)]
 pub(super) struct Voice {
     pub owner: u64,
     pub off: f64,
     pub channel: u32,
+    key: u8,
     patch: u32,
+    overlaps: bool,
     group: u16,
     wave: Arc<Sample>,
     repeat: Option<(usize, usize)>,
@@ -311,10 +339,16 @@ pub(super) struct Voice {
     decay: f32,
     release: f32,
     released: Option<(u64, f32)>,
+    fade: Option<u64>,
     volume: f32,
     step: f64,
     pos: f64,
     age: u64,
+    /// The frame of the next evaluation, and what holds until then.
+    until: u64,
+    speed: f64,
+    gain: Option<[f32; 2]>,
+    slope: [f32; 2],
 }
 
 pub(super) struct Controls {
@@ -325,11 +359,24 @@ pub(super) struct Controls {
     pub sustain: bool,
 }
 impl Voice {
-    pub fn excludes(&self, old: &Self) -> bool {
-        self.group != 0
-            && self.group == old.group
-            && self.channel == old.channel
-            && self.patch == old.patch
+    /// The same key sounds once per channel unless the region allows more.
+    pub fn replaces(&self, old: &Self) -> bool {
+        self.channel == old.channel
+            && (self.key == old.key && !self.overlaps
+                || self.group != 0 && self.group == old.group && self.patch == old.patch)
+    }
+    /// Fade out quickly. False if nothing was heard yet.
+    pub fn cut(&mut self) -> bool {
+        self.fade.get_or_insert(self.age);
+        self.until = 0;
+        self.age != 0
+    }
+    pub fn fading(&self) -> bool {
+        self.fade.is_some()
+    }
+    /// Something changed: evaluate again at the next frame.
+    pub fn refresh(&mut self) {
+        self.until = 0;
     }
     fn envelope(&self, t: f32) -> f32 {
         if t < self.attack {
@@ -350,46 +397,51 @@ impl Voice {
     pub fn release(&mut self) {
         if self.released.is_none() {
             self.released = Some((self.age, self.envelope(self.age as f32 / self.rate)));
+            if self.release < FADE {
+                self.fade.get_or_insert(self.age);
+            }
+            self.until = 0;
         }
     }
-    pub fn sample(&mut self, c: &Controls, tick: f64, out: &mut [f32; 2]) -> bool {
-        if tick >= self.off && !c.sustain {
-            self.release();
+
+    /// The gains of both sides at an age, or None once the voice has ended.
+    fn level(&self, age: u64, c: &Controls) -> Option<[f32; 2]> {
+        let since = |at: u64| (age - at) as f32 / self.rate;
+        let envelope = match self.released {
+            None => self.envelope(since(0)),
+            Some((_, held)) if self.release < FADE => held,
+            Some((at, _)) if since(at) >= self.release => return None,
+            Some((at, held)) => held * db_gain(-960. * since(at) / self.release),
+        };
+        let fade = match self.fade {
+            None => 1.,
+            Some(at) if since(at) >= FADE => return None,
+            Some(at) => 1. - since(at) / FADE,
+        };
+        let a = &self.art;
+        let tremolo = a.lfo_gain + c.wheel * a.wheel_gain;
+        let tremolo = match tremolo {
+            0. => 1.,
+            depth => db_gain(self.lfo(since(0)) * depth),
+        };
+        let gain = BOOST * envelope * self.volume * c.gain * tremolo;
+        let pan = (c.pan + 128. * a.pan).clamp(0., 127.) / 127.;
+        Some([1. - pan, pan].map(|p| (gain * p.sqrt().max(PAN_FLOOR)).min(1.) * fade))
+    }
+    fn lfo(&self, t: f32) -> f32 {
+        if t < self.art.delay {
+            return 0.;
         }
+        ((t - self.art.delay) * std::f32::consts::TAU * self.art.frequency).sin()
+    }
+    fn cents(&self, c: &Controls) -> f32 {
+        let a = &self.art;
         let t = self.age as f32 / self.rate;
-        let envelope = if let Some((at, held)) = self.released {
-            let elapsed = (self.age - at) as f32 / self.rate;
-            if elapsed >= self.release {
-                return false;
-            }
-            held * db_gain(-960. * elapsed / self.release)
-        } else {
-            self.envelope(t)
-        };
-        let pcm = &self.wave.pcm;
-        if let Some((lo, hi)) = self.repeat {
-            if self.pos >= hi as f64 {
-                self.pos = lo as f64 + (self.pos - hi as f64) % (hi - lo) as f64;
-            }
-        } else if self.pos >= pcm.len() as f64 {
-            return false;
+        let mut cents = c.bend;
+        let vibrato = a.lfo_pitch + c.wheel * a.wheel_pitch;
+        if vibrato != 0. {
+            cents += self.lfo(t) * vibrato;
         }
-        let i = self.pos as usize;
-        let next = match self.repeat {
-            Some((lo, hi)) if i + 1 == hi => lo,
-            _ => (i + 1).min(pcm.len() - 1),
-        };
-        let x = pcm[i] as f32;
-        let sample = (x + (pcm[next] as f32 - x) * self.pos.fract() as f32) / 32768.;
-        let a = self.art;
-        let pitch = a.lfo_pitch + c.wheel * a.wheel_pitch;
-        let gain = a.lfo_gain + c.wheel * a.wheel_gain;
-        let lfo = if (gain != 0. || pitch != 0.) && t >= a.delay {
-            ((t - a.delay) * std::f32::consts::TAU * a.frequency).sin()
-        } else {
-            0.
-        };
-        let mut cents = c.bend + lfo * pitch;
         if a.eg_pitch != 0. {
             let level = |time: f32| {
                 if time < a.eg_attack {
@@ -409,17 +461,101 @@ impl Voice {
             };
             cents += eg * a.eg_pitch;
         }
-        self.pos += if cents == 0. {
+        cents
+    }
+
+    /// Set speed and gains for the frames up to the next evaluation. False
+    /// if the voice has ended.
+    fn evaluate(&mut self, frame: u64, off: u64, controls: &impl Fn(u64) -> Controls) -> bool {
+        let mut until = (frame / CONTROL + 1) * CONTROL;
+        if frame < off {
+            until = until.min(off);
+        }
+        let c = controls(until);
+        if frame >= off && !c.sustain {
+            self.release();
+        }
+        // End on the frame, not at the next step.
+        let rest = |at: u64, length: f32| {
+            let end = at + (length * self.rate).ceil() as u64;
+            end.saturating_sub(self.age).max(1)
+        };
+        if let Some(at) = self.fade {
+            until = until.min(frame + rest(at, FADE));
+        }
+        if let (Some((at, _)), true) = (self.released, self.release >= FADE) {
+            until = until.min(frame + rest(at, self.release));
+        }
+        let now = match self.gain {
+            Some(gain) => Some(gain),
+            None => self.level(self.age, &controls(frame)),
+        };
+        let (Some(now), true) = (now, self.level(self.age, &c).is_some()) else {
+            return false;
+        };
+        let frames = until - frame;
+        let next = self.level(self.age + frames, &c).unwrap_or_default();
+        self.gain = Some(now);
+        self.slope = [0, 1].map(|i| (next[i] - now[i]) / frames as f32);
+        let cents = self.cents(&c);
+        self.speed = if cents == 0. {
             self.step
         } else {
             self.step * (cents as f64 / 1200.).exp2()
         };
-        self.age += 1;
-        let tremolo = if gain == 0. { 1. } else { db_gain(lfo * gain) };
-        let value = sample * envelope * self.volume * c.gain * tremolo;
-        let (right, left) = ((c.pan + a.pan).clamp(0., 1.) * std::f32::consts::FRAC_PI_2).sin_cos();
-        out[0] += left * value;
-        out[1] += right * value;
+        self.until = until;
+        true
+    }
+
+    /// Add the frames from `frame` on. `off` is the frame of the note-off,
+    /// `controls` gives the channel's state at a frame. False once ended.
+    pub fn render(
+        &mut self,
+        frame: u64,
+        off: u64,
+        controls: impl Fn(u64) -> Controls,
+        out: &mut [[f32; 2]],
+    ) -> bool {
+        let mut done = 0;
+        while done < out.len() {
+            let at = frame + done as u64;
+            if at >= self.until && !self.evaluate(at, off, &controls) {
+                return false;
+            }
+            let count = (self.until - at).min((out.len() - done) as u64) as usize;
+            if !self.run(&mut out[done..done + count]) {
+                return false;
+            }
+            done += count;
+        }
+        true
+    }
+    fn run(&mut self, out: &mut [[f32; 2]]) -> bool {
+        let pcm = &self.wave.pcm;
+        let mut gain = self.gain.unwrap_or_default();
+        for out in out.iter_mut() {
+            if let Some((lo, hi)) = self.repeat {
+                if self.pos >= hi as f64 {
+                    self.pos = lo as f64 + (self.pos - hi as f64) % (hi - lo) as f64;
+                }
+            } else if self.pos >= pcm.len() as f64 {
+                return false;
+            }
+            let i = self.pos as usize;
+            let next = match self.repeat {
+                Some((lo, hi)) if i + 1 == hi => lo,
+                _ => (i + 1).min(pcm.len() - 1),
+            };
+            let x = pcm[i] as f32;
+            let sample = (x + (pcm[next] as f32 - x) * (self.pos - i as f64) as f32) / 32768.;
+            for side in 0..2 {
+                out[side] += sample * gain[side];
+                gain[side] += self.slope[side];
+            }
+            self.pos += self.speed;
+        }
+        self.gain = Some(gain);
+        self.age += out.len() as u64;
         true
     }
 }

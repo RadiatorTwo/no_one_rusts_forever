@@ -90,7 +90,8 @@ fn trace() -> bool {
 }
 
 /// `--no-video`: videos end at once, as if played to their end (for debugging).
-fn no_video() -> bool {
+/// A game with a movie player of its own turns it off by this too (`Game::command_line`).
+pub fn no_video() -> bool {
     static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         recomp::config::env("NO_VIDEO")

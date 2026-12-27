@@ -3,13 +3,67 @@
 # 0x401000 entry_example  the program's entry
 
 # lithtech.exe
+0x401850 LoadBink  LoadLibraryA of Binkw32.dll; when it fails there are no films
+0x4023a0 DrawFilmFrame  A film's picture through an off-screen surface, Blt to the back buffer
+0x408c50 RenderCamera  Draw the world through a camera object
+0x413af0 UpdateClientShell  Once a frame: the local server's update, then the messages it sent
+0x415b70 UpdateWorldTextures  Move the world's animated textures by the server's step as the client was told it (shell +1Ch; time +18h), in whole milliseconds (0x415b83)
+0x415bd0 UpdateClientWorld  Once a frame, after cshell has drawn: models, particle systems and other objects (hooked)
+0x415c10 UpdateParticleSystems  Move particles, make cull centres right, link moved systems again
+0x415d20 UpdateClientModels  Move model animations by the frame's whole milliseconds, the rest is dropped
+0x42c3b0 UpdateClientTime  Client time (+1244h) from timeGetTime, frame time (+1240h) as the difference
+0x420750 MoveObject  Set an object's place and link it into the world tree (4th argument: even if not moved)
+0x44fdb0 UpdateMainTracker  ILTModel slot 2Ch: move a model's animation by seconds, cut to whole milliseconds (0x44fdc7); the loading screen's models (hooked)
+0x45a9d0 MoveParticles  Age and move the particles of a system, widen its bounds (+210h to +224h)
+0x45ad40 ParticleCullSphere  Cull centre (+1E8h) and radius (+1F4h) from place (+16Ch) and bounds
 0x45d504 ScalePixelChannel  Floor of v * (2^bits - 1) / 255
+0x466c40 UpdateServerObject  One object, one step: a model's animations by the step in whole milliseconds (0x466c5e), then its movement
+0x46d280 SaveObjects  Write a list of objects to a .sav file (server interface +1FCh; 0x431570 does it)
+0x46d300 RestoreObjects  Read them back from the file (server interface +200h; 0x431fe0 does it)
+0x470f60 UpdateServerObjects  Every active object of the server, one step
+0x471480 UpdateServerSounds  First of a step (from 0x4717e1): step +6B0h, game time +6CCh and last time +6D8h are written already (hooked)
+0x471630 ServerUpdate  The server's frame (flags, client time); last time +6D8h, game time +6CCh, step +6B0h (hooked)
+0x471782 ClampServerStep  Step at least 0.01 s and at most 0.2 s, then added to the game time
+0x48fd90 ftol  Cut a float to a whole number; times 1000 before it for every animation step
 
 # cshell.dll (preferred base 0x10000000)
+0x10035c80 NextLogoFilm  Start the next film; none left, not found or DisableMovies set: the menu
+0x10035d40 LogoFilmName  Name of film 0, 1 or 2, else 0
+0x10072f80 ClientUpdate  The client shell's frame (slot +34h): update, then draw
+0x100275e0 SaveSlot  Save menu: SaveGame, then the slot's line in Save0000.ini (slot 0: Quick.sav)
+0x100791b0 StartWorld  Loading screen, start the server if needed, then message 0B4h: flags, world, keep-alive and save file
+0x100797d0 LoadGame  StartWorld with a saved game's file and flag 3
+0x10079830 SaveGame  Message 0B5h with the file name to the server, then Continue in Save0000.ini
+0x1007b360 WriteClientState  The client's own state (interface, music, vectors, flags) into a load or save message
+0x1007b6c0 ReadClientState  Take that state back from the server's message
+0x1007ba10 QuickSave  F6: writes SaveGame00 in Save0000.ini; the file follows in the next frame (+30A00h)
+0x1007bb80 QuickLoad  F9: reads SaveGame00, then LoadGame with Quick.sav
+0x1007a900 RenderFrame  3D picture by RenderCamera, then the 2D display
+0x1008b350 CheatInfiniteAmmo  Set or clear InfiniteAmmo, tell the server (cheat 10h)
+0x1009ccb0 SetPlayerAmmo  Take over a weapon's ammunition count (and that the player has it)
+0x1009e930 GetAmmoCount  Rounds of an ammunition type, magazine included
+0x10090de0 HideMuzzleFlash  Particles, model and light off
+0x10090e70 ShowMuzzleFlash  Particles, model and light on
+0x10090f30 PlaceMuzzleFlash  Place of particles, model and light
+0x100a2220 InitWeaponBindings  Load the hotkey icons of the ten weapon keys; reads BindingIconAlpha, BindingIconSize
+0x100a2470 DrawWeaponBindings  Column of weapon icons at the right edge; nothing if BindingIconAlpha is below 0.1
+0x100ca410 UpdatePlayerWeapon  First person weapon: place, state, then the muzzle flash
+0x100cbd20 UpdateMuzzleFlash  Show and place the flash while its duration lasts, else hide it (hooked)
+0x100cbe60 StartMuzzleFlash  Remember the time of the shot (weapon +1738h)
+0x100cc3e0 DecrementAmmo  One round less after a shot, unless infinite; reload when the magazine is empty
+0x1011aca4 InfiniteAmmo  Flag of the cheat, client side
 0x1009de9b DrawAmmoCounter  Draw %d/%d with shadow and yellow number fonts through 0x1009df23
 0x100ed4b0 ScanBitmapFont  Find glyph boundaries at black columns
 0x1011b458 NumberFontBack  Ammunition counter shadow
 0x1011b45c NumberFontFore  Ammunition counter foreground
+
+# object.lto (preferred base 0x10000000)
+0x100fdf90 PlayerActivate  E: ray to ActivateDistance; activates the object hit, for level geometry plays the surface's ActivationSnd
+0x100d3f30 HandleLoadGameMsg  Message 0B4h: keep-alives to Kpalv.sav, load the world, restore objects, run it
+0x100d4350 HandleSaveGameMsg  Message 0B5h: collect the objects, SaveObjects to the named file
+0x101324e0 WeaponFire  A shot on the server: checks the ammunition, sends the bullets, takes a round
+0x10138370 DecrementAmmo  One round less of an ammunition type, not below 0
+0x101d0434 InfiniteAmmo  Flag of the cheat, server side; toggled at 0x100d37b2
 
 # d3d.ren (preferred base 0x10000000)
 0x10037ef0 SelectTextureFormat  Choose compressed format if enabled and enumerated
@@ -17,5 +71,13 @@
 0x1003a684 CheckTextureSize  Check texture data size
 0x1003a7e7 CheckLinearSize  Compare compressed surface linear size
 0x1003adfb EnumTextureFormats  Collect Direct3D texture formats
+0x100508b0 DrawParticleSystem  Reject by cull centre and radius, then draw
 0x1006b34a DynamicLightChannel  Transform colour channel c to 2c - 255
 0x10079e30 CompressedTextureSize  Compute DXT level size
+
+# binkw32.dll (preferred base 0x10000000)
+0x100088d0 FillSound  Load decoded sound into every buffer that is ready; loops until none is
+0x10008c30 SoundThread  Calls FillSound every 5 to 10 ms
+0x10026e30 MilesReady  AIL_sample_buffer_ready, kept until the buffer is loaded; asks for an underrun
+0x10026ec0 MilesUnlock  AIL_load_sample_buffer with what was filled
+0x10027040 MilesEndOfBuffer  Callback at a buffer's end: FillSound (we never call it)
