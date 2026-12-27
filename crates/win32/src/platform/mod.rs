@@ -23,6 +23,7 @@ pub mod dialog;
 pub mod dinput;
 pub mod display;
 pub mod dplay;
+mod dmusic;
 pub mod dshow;
 pub mod dsound;
 #[cfg(windows)]

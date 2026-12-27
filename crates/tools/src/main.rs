@@ -13,6 +13,9 @@
 //! rtools iscab    <data1.hdr|data1.cab> [--extract <dir>]   an InstallShield 5/6 cabinet's files
 //! rtools isz      <data.z> [--extract <dir>]   an InstallShield 3 archive's files
 //! rtools movie    <file.mpg> [out dir]      decode an MPEG-1 movie (frames.rgb, audio.raw)
+//! rtools dmusic   <CD 2 image> [--segment <path>] [--variation <1..32>] [--events] [--out <wav>]
+//! rtools dmusic   <CD 2 image> --check
+//! rtools dmusic   <CD 2 image> --playlist Silence,MedIntro,Med1,... [--theme NOLFTHEME] [--out target/playlist.wav] [--events]
 //! rtools vermap   <reference exe> <other exe> <functions.json> [--show] [--check <file>]   address map between versions (--show: the alignment; --check: how the addresses in a file map)
 //! rtools vermatch <reference exe> <other exe> [--seeds <file>]   the same for a build whose functions changed or moved
 //!
@@ -123,15 +126,468 @@ fn main() {
         Some("iscab") => iscab(&args),
         Some("isz") => isz(&args),
         Some("movie") => movie(&args),
+        Some("dmusic") => {
+            if let Err(e) = dmusic(&args) {
+                eprintln!("dmusic: {e}");
+                std::process::exit(1);
+            }
+        }
         Some("vermap") => vermap::run(&args),
         Some("vermatch") => vermatch::run(&args),
         _ => {
             eprintln!(
-                "usage: rtools imports|missing|simd|dis|at|smc|dialogs|iso|iscab|isz|movie|vermap|vermatch ... (see the source's head)"
+                "usage: rtools imports|missing|simd|dis|at|smc|dialogs|iso|iscab|isz|movie|dmusic|vermap|vermatch ... (see the source's head)"
             );
             std::process::exit(2);
         }
     }
+}
+
+use std::collections::BTreeMap;
+use std::io::{Error, Result as IoResult};
+use std::sync::Arc;
+use win32::dmusic::{self as dm, Loader, RATE};
+
+struct MusicFiles<'a> {
+    read: &'a mut dyn FnMut(&str) -> IoResult<Vec<u8>>,
+    dir: String,
+    styles: BTreeMap<String, Arc<dm::Style>>,
+    banks: BTreeMap<String, Arc<dm::Bank>>,
+}
+impl MusicFiles<'_> {
+    fn load(&mut self, file: &str) -> IoResult<Vec<u8>> {
+        (self.read)(&format!("{}/{file}", self.dir))
+    }
+    fn bands(&mut self) -> IoResult<Vec<dm::Download>> {
+        let control = self.load(&format!(
+            "{}.TXT",
+            self.dir.rsplit('/').next().unwrap_or_default()
+        ))?;
+        let mut bands = Vec::new();
+        for line in String::from_utf8_lossy(&control).lines() {
+            let mut fields = line.split_whitespace();
+            if !fields
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("BAND"))
+            {
+                continue;
+            }
+            let file = fields
+                .next()
+                .ok_or_else(|| Error::other("missing band style"))?;
+            let name = fields
+                .next()
+                .ok_or_else(|| Error::other("missing band name"))?;
+            let style = self.style(&dm::Reference {
+                file: Some(file.into()),
+                guid: None,
+            })?;
+            let b = style
+                .bands
+                .iter()
+                .find(|b| b.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| Error::other(format!("{file} has no band {name}")))?;
+            bands.push(b.download(self)?);
+        }
+        Ok(bands)
+    }
+}
+fn music_file(r: &dm::Reference) -> IoResult<String> {
+    r.file
+        .as_ref()
+        .map(|f| f.to_ascii_uppercase())
+        .ok_or_else(|| Error::other("expected filename"))
+}
+impl Loader for MusicFiles<'_> {
+    fn style(&mut self, r: &dm::Reference) -> IoResult<Arc<dm::Style>> {
+        let file = music_file(r)?;
+        if let Some(s) = self.styles.get(&file) {
+            return Ok(s.clone());
+        }
+        let style = Arc::new(
+            dm::Style::parse(&self.load(&file)?)
+                .map_err(|e| Error::other(format!("{file}: {e}")))?,
+        );
+        self.styles.insert(file, style.clone());
+        Ok(style)
+    }
+    fn collection(&mut self, r: &dm::Reference) -> IoResult<Arc<dm::Bank>> {
+        let file = music_file(r)?;
+        if let Some(b) = self.banks.get(&file) {
+            return Ok(b.clone());
+        }
+        let bank = Arc::new(
+            dm::Bank::parse(&self.load(&file)?)
+                .map_err(|e| Error::other(format!("{file}: {e}")))?,
+        );
+        self.banks.insert(file, bank.clone());
+        Ok(bank)
+    }
+}
+
+fn performance(bands: &[dm::Download]) -> dm::Performance {
+    let mut p = dm::Performance::new(RATE, 48);
+    for b in bands {
+        p.play(b.segment(0), dm::SECONDARY);
+    }
+    p
+}
+
+#[derive(Default)]
+struct Busy {
+    voices: usize,
+    frame: u64,
+    path: String,
+    take: Option<(Vec<dm::Download>, Arc<dm::Score>)>,
+}
+impl Busy {
+    fn check(
+        &mut self,
+        path: &str,
+        bands: &[dm::Download],
+        score: Arc<dm::Score>,
+    ) -> IoResult<bool> {
+        let mut p = performance(bands);
+        let id = p.play(score.clone(), 0);
+        let mut audible = false;
+        let mut window = [0; 100];
+        let mut sum = 0;
+        let mut best = (0, 0);
+        let mut i = 0;
+        while p.is_playing(dm::Which::Instance(id)) {
+            let mut block = [[0.; 2]; 441];
+            p.mix(&mut block);
+            for x in block.iter().flatten() {
+                if !x.is_finite() {
+                    return Err(Error::other("non-finite sample"));
+                }
+                audible |= *x != 0.;
+            }
+            sum -= window[i];
+            window[i] = p.voice_count();
+            sum += window[i];
+            i = (i + 1) % 100;
+            if sum > best.0 {
+                best = (sum, p.frame().saturating_sub(RATE as u64));
+            }
+        }
+        if best.0 > self.voices {
+            *self = Self {
+                voices: best.0,
+                frame: best.1,
+                path: path.into(),
+                take: Some((bands.to_vec(), score)),
+            };
+        }
+        Ok(audible)
+    }
+
+    fn benchmark(self) {
+        let Some((bands, score)) = self.take else {
+            return;
+        };
+        let mut p = performance(&bands);
+        p.play(score, 0);
+        for _ in 0..self.frame / 441 {
+            p.mix(&mut [[0.; 2]; 441]);
+        }
+        let mut out = vec![[0.; 2]; RATE as usize];
+        let mut wall = 0.;
+        let mut cpu = 0.;
+        const RUNS: usize = 64;
+        for _ in 0..RUNS {
+            let mut take = p.clone();
+            out.fill([0.; 2]);
+            let begin = thread_ms();
+            let start = std::time::Instant::now();
+            take.mix(std::hint::black_box(&mut out));
+            wall += start.elapsed().as_secs_f64() * 1000.;
+            cpu += thread_ms() - begin;
+        }
+        println!(
+            "{} frame {}, {:.2} mean voices, {RUNS} runs of 1s: {:.3} ms wall, {:.3} ms thread CPU per run",
+            self.path,
+            self.frame,
+            self.voices as f64 / 100.,
+            wall / RUNS as f64,
+            cpu / RUNS as f64
+        );
+    }
+}
+#[cfg(windows)]
+fn thread_ms() -> f64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn GetThreadTimes(
+            thread: *mut std::ffi::c_void,
+            created: *mut u64,
+            exit: *mut u64,
+            kernel: *mut u64,
+            user: *mut u64,
+        ) -> i32;
+    }
+    let (mut created, mut exit, mut kernel, mut user) = (0, 0, 0, 0);
+    // FILETIMEs are pairs of DWORDs in 100 ns units. All four outputs
+    // are live, distinct and aligned for the call on this thread.
+    if unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut created,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return f64::NAN;
+    }
+    (kernel + user) as f64 / 10000.
+}
+#[cfg(not(windows))]
+fn thread_ms() -> f64 {
+    f64::NAN
+}
+
+fn levels(frames: &[[f32; 2]]) -> IoResult<(f32, f64)> {
+    let mut peak = 0f32;
+    let mut power = 0.;
+    for &x in frames.iter().flatten() {
+        if !x.is_finite() {
+            return Err(Error::other("non-finite sample"));
+        }
+        peak = peak.max(x.abs());
+        power += (x as f64).powi(2);
+    }
+    Ok((peak, (power / (2 * frames.len()).max(1) as f64).sqrt()))
+}
+
+fn dmusic(args: &[String]) -> std::io::Result<()> {
+    use std::io::{BufWriter, Write};
+    let image = args
+        .get(1)
+        .ok_or_else(|| Error::other("expected the CD 2 data image"))?;
+    let mut iso =
+        win32::iso::Iso::open(image.as_ref()).ok_or_else(|| Error::other("invalid CD image"))?;
+    let mut entry = iso.root();
+    for name in ["Data", "NOLF2.REZ"] {
+        entry = iso
+            .get(&entry, name)
+            .ok_or_else(|| Error::other(format!("missing {name} on CD")))?;
+    }
+    let mut rez = win32::rez::Rez::open(iso.open_file(&entry)?)?;
+    let paths = rez
+        .files()
+        .iter()
+        .map(|f| f.path.replace('\\', "/"))
+        .filter(|p| p.starts_with("MUSIC/"))
+        .collect::<Vec<_>>();
+    let mut read = |name: &str| {
+        let file = rez
+            .find(name)
+            .cloned()
+            .ok_or_else(|| Error::other(format!("missing {name}")))?;
+        rez.read(&file)
+    };
+    let playlist = opt(args, "--playlist");
+    let segment = opt(args, "--segment")
+        .unwrap_or("MUSIC/NOLFORCH/TENSION.SGT")
+        .replace('\\', "/");
+    let dir = if playlist.is_some() {
+        format!("MUSIC/{}", opt(args, "--theme").unwrap_or("NOLFTHEME"))
+    } else {
+        segment
+            .rsplit_once('/')
+            .map_or("", |(dir, _)| dir)
+            .to_string()
+    };
+    let mut files = MusicFiles {
+        read: &mut read,
+        dir,
+        styles: BTreeMap::new(),
+        banks: BTreeMap::new(),
+    };
+    if args.iter().any(|a| a == "--check") {
+        let mut themes = BTreeMap::<_, Vec<_>>::new();
+        for path in paths.iter().filter(|p| p.ends_with(".SGT")) {
+            if let Some((dir, name)) = path.rsplit_once('/') {
+                themes.entry(dir).or_default().push(name);
+            }
+        }
+        let mut busy = Busy::default();
+        let mut total = [0; 3];
+        println!("theme                 audible silent failed");
+        for (dir, names) in themes {
+            files.dir = dir.into();
+            files.styles.clear();
+            files.banks.clear();
+            let bands = files.bands();
+            let mut stats = [0; 3];
+            for name in names {
+                let path = format!("{dir}/{name}");
+                let check = (|| {
+                    let bands = bands.as_ref().map_err(|e| Error::other(e.to_string()))?;
+                    let seg = dm::Segment::parse(&files.load(name)?)?;
+                    let score = seg.prepare(1, &mut files, &mut dm::Choices::new(1))?;
+                    busy.check(&path, bands, score)
+                })();
+                let index = match check {
+                    Ok(true) => 0,
+                    Ok(false) => 1,
+                    Err(e) => {
+                        eprintln!("{path}: {e}");
+                        2
+                    }
+                };
+                stats[index] += 1;
+                total[index] += 1;
+            }
+            println!("{dir:22} {:6} {:6} {:6}", stats[0], stats[1], stats[2]);
+        }
+        println!(
+            "{:22} {:6} {:6} {:6}",
+            "total", total[0], total[1], total[2]
+        );
+        busy.benchmark();
+        return Ok(());
+    }
+
+    let mut choices = dm::Choices::new(1);
+    if let Some(s) = opt(args, "--variation") {
+        let v = s.parse::<u8>().map_err(Error::other)?;
+        if !(1..=32).contains(&v) {
+            return Err(Error::other("variation must be in 1..=32"));
+        }
+        choices.fixed = Some(v - 1);
+    }
+    let names = if let Some(list) = playlist {
+        list.split(',')
+            .map(|s| {
+                let s = s.trim();
+                if s.to_ascii_uppercase().ends_with(".SGT") {
+                    s.to_owned()
+                } else {
+                    format!("{s}.sgt")
+                }
+            })
+            .collect::<Vec<_>>()
+    } else {
+        vec![segment.rsplit('/').next().unwrap_or_default().into()]
+    };
+    let bands = files.bands()?;
+    let mut p = performance(&bands);
+    let mut scores = Vec::new();
+    for (index, name) in names.iter().enumerate() {
+        let seg = dm::Segment::parse(&files.load(name)?)?;
+        let score = seg.prepare(index as u64 + 1, &mut files, &mut choices)?;
+        if args.iter().any(|a| a == "--events") {
+            for n in score.notes() {
+                println!(
+                    "event {} {} {} {} {}",
+                    score.id(),
+                    n.start,
+                    n.channel,
+                    n.duration,
+                    n.key
+                );
+            }
+        }
+        scores.push(score);
+    }
+    let mut queue = scores.iter();
+    let mut current = p.play(
+        queue
+            .next()
+            .ok_or_else(|| Error::other("empty playlist"))?
+            .clone(),
+        0,
+    );
+    if names.len() > 1
+        && names[0].eq_ignore_ascii_case("silence.sgt")
+        && names[1].eq_ignore_ascii_case("medintro.sgt")
+    {
+        p.stop(dm::Which::All, dm::DEFAULT);
+        current = p.play(queue.next().unwrap().clone(), dm::DEFAULT);
+    }
+    let mut audio = Vec::new();
+    let mut starts = BTreeMap::new();
+    let mut end = None;
+    loop {
+        while let Some(n) = p.notification() {
+            if n.segment == 0 {
+                continue;
+            }
+            let name = &names[n.segment as usize - 1];
+            let at = n.frame as usize;
+            println!("frame {at} {:?} instance {} {name}", n.kind, n.instance);
+            match n.kind {
+                dm::Kind::Start => {
+                    starts.insert(n.instance, at);
+                }
+                dm::Kind::AlmostEnd if n.instance == current => {
+                    if let Some(score) = queue.next() {
+                        current = p.play(score.clone(), dm::QUEUE);
+                    }
+                }
+                dm::Kind::End | dm::Kind::Abort => {
+                    let start = starts[&n.instance];
+                    let (peak, rms) = levels(&audio[start..at])?;
+                    println!("{name} {} frames peak {peak:.6} RMS {rms:.6}", at - start);
+                    if n.instance == current {
+                        end = Some(at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if end.is_some() {
+            break;
+        }
+        let start = audio.len();
+        if start > RATE as usize * 3600 {
+            return Err(Error::other("WAV exceeds one hour"));
+        }
+        audio.resize(start + 441, [0.; 2]);
+        p.mix(&mut audio[start..]);
+    }
+    audio.truncate(end.unwrap_or_default());
+    let (peak, rms) = levels(&audio)?;
+    let gain = if peak > 0. { 0.9 / peak } else { 1. };
+    let frames = audio.len();
+    let default = if playlist.is_some() {
+        "target/playlist.wav".into()
+    } else {
+        format!(
+            "target/dis/music/{}.wav",
+            Path::new(&segment)
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| Error::other("missing segment name"))?
+        )
+    };
+    let path = Path::new(opt(args, "--out").unwrap_or(&default));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut out = BufWriter::new(std::fs::File::create(path)?);
+    let size = frames as u32 * 4;
+    out.write_all(b"RIFF")?;
+    out.write_all(&(36 + size).to_le_bytes())?;
+    out.write_all(b"WAVEfmt \x10\0\0\0\x01\0\x02\0")?;
+    out.write_all(&RATE.to_le_bytes())?;
+    out.write_all(&(RATE * 4).to_le_bytes())?;
+    out.write_all(b"\x04\0\x10\0data")?;
+    out.write_all(&size.to_le_bytes())?;
+    for &x in audio.iter().flatten() {
+        out.write_all(&((x * gain * 32767.0).round() as i16).to_le_bytes())?;
+    }
+    out.flush()?;
+    println!(
+        "{}: {frames} frames ({:.6} s), mix peak {peak:.6}, RMS {rms:.6}, WAV gain {gain:.6}",
+        path.display(),
+        frames as f64 / RATE as f64
+    );
+    Ok(())
 }
 
 fn imports(args: &[String]) {

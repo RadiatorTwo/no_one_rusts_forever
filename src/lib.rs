@@ -212,3 +212,57 @@ impl Game for MyGame {
 
 /// The game, for the program (main.rs) and the launcher (launcher/).
 pub static GAME: MyGame = MyGame;
+
+#[test]
+fn temporary_files_and_extracted_modules_stay_out_of_the_install_directory() {
+    use recomp::rt::{Cpu, ESP};
+    use std::fs;
+    use win32::platform::{self, cstr, host_path, mem, put_cstr};
+
+    // Exercise the real path resolver and imports with an empty test installation.
+    let root = std::env::temp_dir().join(format!("nolf_temp_test_{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let game = root.join("Game");
+    fs::create_dir(&game).unwrap();
+    win32::game::set(&GAME);
+    assert!(platform::set_game_dir(game.clone()));
+    platform::reserve_memory();
+    let mut cpu = Cpu::new(mem());
+    let stack = platform::alloc(640);
+    cpu.r[ESP] = stack;
+    let (dir, prefix, file) = (stack + 32, stack + 300, stack + 320);
+    let mut call = |name: &str, args: &[u32]| {
+        let import = platform::kernel32::IMPORTS.iter().find(|i| i.0 == name).unwrap();
+        assert_eq!(import.1 as usize, args.len());
+        for (i, &v) in args.iter().enumerate() {
+            mem().wr32(stack + 4 + 4 * i as u32, v);
+        }
+        import.2(&mut cpu)
+    };
+    let needed = call("GetTempPathA", &[0, 0]);
+    assert!((2..=260).contains(&needed));
+    assert_eq!(call("GetTempPathA", &[needed, dir]), needed - 1);
+    let path = cstr(dir);
+    assert!(path.ends_with('\\'));
+    let temp = host_path(&path);
+    assert!(temp.is_dir() && temp.starts_with(&game) && temp != game);
+    for name in REZ_DLLS {
+        fs::write(game.join(name), b"installed").unwrap();
+        put_cstr(file, &format!("{path}{name}"), 260);
+        // GENERIC_WRITE, CREATE_ALWAYS, as when extracting from the archive.
+        let h = call("CreateFileA", &[file, 0x4000_0000, 0, 0, 2, 0, 0]);
+        assert_ne!(h, u32::MAX);
+        assert_eq!(call("CloseHandle", &[h]), 1);
+        assert!(temp.join(name).is_file());
+        assert_eq!(fs::read(game.join(name)).unwrap(), b"installed");
+    }
+    put_cstr(prefix, "cres", 16);
+    fs::write(temp.join("cre1.TMP"), b"keep").unwrap();
+    assert_eq!(call("GetTempFileNameA", &[dir, prefix, 0, file]), 2);
+    assert_eq!(host_path(&cstr(file)), temp.join("cre2.TMP"));
+    assert!(temp.join("cre2.TMP").is_file());
+    assert_eq!(fs::read(temp.join("cre1.TMP")).unwrap(), b"keep");
+    assert!(!game.join("cre2.TMP").exists());
+    platform::free(stack);
+    fs::remove_dir_all(root).unwrap();
+}

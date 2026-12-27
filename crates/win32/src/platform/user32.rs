@@ -240,6 +240,14 @@ pub fn poll_input() {
     }
 }
 
+/// Bit 7 distinguishes extended keys internally. Keep the existing WM_KEY* scan
+/// codes and flags for games that read messages.
+pub(super) fn key_lparam(scan: u8, down: bool, repeat: bool) -> u32 {
+    1 | ((scan & 0x7f) as u32) << 16
+        | if repeat { 1 << 30 } else { 0 }
+        | if down { 0 } else { 3 << 30 }
+}
+
 /// Turn window-system input into messages and key state; due timers post WM_TIMER.
 fn poll(wait: Duration) {
     LAST_POLL.store(
@@ -277,10 +285,7 @@ fn poll(wait: Duration) {
                 } else {
                     *k &= !0x80;
                 }
-                let lp = 1
-                    | (scan as u32) << 16
-                    | if repeat { 1 << 30 } else { 0 }
-                    | if down { 0 } else { 3 << 30 };
+                let lp = key_lparam(scan, down, repeat);
                 let sys = vk == 0x12 || key_alt(&s.keys) && vk != 0x12;
                 let msg = match (down, sys) {
                     (true, false) => WM_KEYDOWN,

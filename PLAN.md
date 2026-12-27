@@ -18,9 +18,12 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
 
 ## 3. Playing
 
-- [ ] the first level starts and plays: it starts (cutscenes, then the first person view in
-  UNITY's hall, 2026-12-26); walking does not work yet, see "Go on here"
-- [ ] sound, music, videos: speech and effects play (2026-12-26); DirectMusic and Bink missing
+- [ ] the first level starts and can be played as far as tested: walking, jumping, crouching,
+  looking, the Escape menu, shooting and weapon change (scripted input and screenshots,
+  2026-12-26). The start: cutscenes, then the first person view in UNITY's hall. Open: the
+  level was not played through, and nobody has tried a real keyboard and mouse.
+- [ ] sound, music, videos: speech and effects play (2026-12-26); DirectMusic starts in the
+  main menu, corrections open; Bink still missing.
 - [ ] saving and loading
 - [ ] the whole game played through
 
@@ -76,11 +79,11 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
   (0x50000000...). The first start compiles for about a minute, later ones take 3.5 s to
   the window.
 - The engine copies cshell.dll and cres.dll out of the .REZ itself at every start, into the
-  folder GetTempPathA names. That is the game folder here, so it writes the same bytes over
-  the files `prepare` made and then loads them by that path, which `module` knows. It works,
-  but: every start rewrites 2 MB, and GetTempFileNameA leaves an empty `creN.TMP` in the game
-  folder each time. Open: give it a temp folder of its own and answer LoadLibraryA from there
-  by file name, or hook the copy away.
+  folder GetTempPathA names. Before, that was the game folder: every start rewrote 2 MB
+  there, and GetTempFileNameA left an empty `creN.TMP` in the game folder each time.
+  Done: GetTempPathA answers `game_files/Game/WINDOWS/TEMP`, and empty .TMP files of earlier
+  runs are removed at the first call. The clean-up has a unit test but was not checked in
+  the game. 22 old empty creN.TMP files lie in `game_files/Game` and may be deleted by hand.
 - `cresl.dll` (texts of another language) is not on the US CDs; the engine asks for it and
   goes on without.
 - Still missing at this point (the start's list): DirectDrawCreateEx; 46 of Miles (3D
@@ -124,9 +127,8 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
   GetKeyboardLayout, MapVirtualKeyExA, MapWindowPoints; gdi32 Set/GetTextCharacterExtra
   (no spacing kept). `--trace-api=Window,Cursor` logs only imports with these parts in their
   name (all of them slowed the game too much to reach the menu).
-- Open: DirectMusic (CoCreateInstance of CLSID_DirectMusicPerformance fails, the game goes
-  on without music), Binkw32.dll (LoadLibraryA fails, no logo videos), winsock #4 #6 #18
-  #21 #151.
+- Open: Binkw32.dll (LoadLibraryA fails, no logo videos), winsock #4 #6 #18 #21 #151.
+  DirectMusic: see "Go on here" and the state section below.
 
 ### The first mission (2026-12-26)
 
@@ -148,20 +150,90 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
   keeps the user data (0x21113980). Now so in `miles.rs`. Checked with `--audio-out` (levels of
   menu, briefing, cutscene), not by ear.
 
-Go on here:
+Go on here: the state at the stop is in "### State at the stop (2026-12-26, late evening)"
+below. Start there.
 
-- [ ] The keyboard does nothing in the mission. Seen: the engine applies each `rangebind` of
-  autoexec.cfg by IDirectInputDevice::EnumObjects (from 0x4386ba) and we answer without calling
-  the callback (`dinput.rs` KM_DEVICE: `ok`). At the end of its start it writes autoexec.cfg
-  anew, without the bindings it could not apply (10002 -> 6373 bytes); from then on not even
-  `enabledevice "##keyboard"` is in it. To do: EnumObjects for keyboard and mouse
-  (DIDEVICEOBJECTINSTANCEA: the keys with their DIK as offset, x/y/z axis, "Button 0"...), look
-  at what the callback reads, SetDataFormat with the engine's own format; then take
-  autoexec.cfg from CD 1 (`Game/autoexec.cfg`) again: the one in game_files is without bindings.
-- [ ] The fog is missing in some runs (snow scene of the first cutscene: blue fog in most runs,
-  none and glaring snow in others, with the same build). Cause not known.
+- [x] The keyboard does nothing in the mission: fixed. Cause: the engine applies each
+  `rangebind` of autoexec.cfg by IDirectInputDevice::EnumObjects (from 0x4386ba), and we
+  answered without calling the callback (`dinput.rs` KM_DEVICE). Now EnumObjects and
+  SetDataFormat, with the game's own format, for keyboard and mouse; the bindings survive in
+  autoexec.cfg.
 - [ ] With `--background` the window's display changed to the main one (480 Hz) in some runs.
+  Fixed: Windows showed the window on the main display before it was moved; now it stays
+  hidden until it is in place (4 runs before, 4 after). Open: a change of display in the
+  middle of a run was not seen again and not explained; independent check still open.
+- [ ] The fog is missing in some runs: item 1 of the state section below.
 - [ ] AIL_open_stream (0: not opened), 3D samples' resume and offset: made, not seen used.
+
+### State at the stop (2026-12-26, late evening)
+
+Everything since commit fb29908 is uncommitted in the working tree. Also fixed:
+`crates/recomp/tests/catch.rs` failed in the debug profile (now `wrapping_sub`).
+Work in this order:
+
+1. **Fog missing** in the snow scene of the first cutscene: 4 of 12 runs without fog (build of
+   20:38), all or nothing for the whole scene. Not the FogEnable line in autoexec.cfg: fog came
+   and went with that line at 0, at 1 and removed. cshell.dll overwrites the value from the
+   world's properties at level load (0x1007a180 -> 0x1007a5d0).
+   Proven in our code: `d3d.rs` keeps the device's state per thread (STATE, about line 1587;
+   FIXED, about line 1069); in Direct3D the state belongs to the device. `d3d.ren` sends fog
+   states only on change and remembers them in global memory (0x100316f1-0x1003174a,
+   0x1008CA8C). While a level loads, a thread of cshell.dll draws the loading screen
+   (0x10041351).
+   Hypothesis, not measured: the states land in the loading thread's STATE and the main thread
+   draws without fog.
+   To do: one state for the device behind a lock (watch out for nested borrows that become
+   deadlocks, and the lock order; GL objects stay per thread); tests that a state set in one
+   thread is seen in another; then at least 8 runs, all with fog; frame rate before and after.
+   Test of the hypothesis without a new build: `"DynamicLoadScreen" "0"` in autoexec.cfg
+   should give fog in every run. Not started.
+
+2. **DirectMusic.** The sequencer (`crates/win32/src/dmusic`) loads all 388 segments (381
+   audible, 7 silent and meant to be). The COM objects (`crates/win32/src/platform/dmusic.rs`,
+   hooked into `dshow.rs` and `dsound.rs`) are written; the developer was cut off by a usage
+   limit before testing. Seen in one run: the menu's playlist starts in the right order
+   (Silence, MedIntro, Med1, Med2 queued), and MedIntro and Med1 join on the same frame.
+   Not verified: the rest of the playlist, the change into a mission, the exit, the sound
+   itself. Open:
+   - (a) the findings of the comparison with real DirectMusic (`docs/DIRECTMUSIC.md`, section
+     "Compared with real DirectMusic");
+   - (b) the test `platform::dmusic::tests::nested_load_and_player_lifetimes` fails: about
+     line 1060 it asks for bank(8, false), a loop longer than the 4-sample test wave;
+   - (c) `platform/dmusic.rs` indexes its tables with pointers from the guest and with
+     instance ids: answer an error instead of a panic;
+   - (d) QA in the game: playlist over 120 s with `--audio-out`; the way into the mission
+     twice; "objects remaining" at the exit; frame rate with and without music
+     (`MusicEnable 0`).
+   The comparison's programs and logs are in `target/dmusic_ref` (git-ignored, with extracted
+   music: never commit).
+
+3. **Ammunition counter** (bottom right): the black shadow is right ("8/280"), the yellow text
+   shows "8.280"; elsewhere "00/280" becomes "0/.28/". Some glyphs are taken one place too far
+   to the left in the character set ('.', '/', '0'): the same character is right at one
+   position and wrong at another. Pictures: `target/visual/sheets/ammo_a.png`, `ammo_b.png`.
+   Cause not known. Candidates: character widths of our gdi32 (the engine makes FontData.fnt
+   with it), rounding of floats, blits with a colour key. The search has only begun
+   (`target/re_picture`).
+
+4. **Colours.** The light of a shot turns a near wall pink with stripes
+   (`target/visual/shots/p4/159720.png`, `p5/135061.png`), and plain walls show faint green
+   and purple diagonal bands from near (`p2/146092.png`). Hypothesis: rounding of the 16-bit
+   textures to which the DXT textures are converted. To check: offering DXT and 8888 in
+   EnumTextureFormats; `dxt.rs` and the conversions in `ddraw.rs`; the format of light maps
+   and dynamic lights.
+
+5. **Seen, not judged** for want of a reference: the column of weapon icons stays at the right
+   edge; no muzzle flash seen on the revolver; E at a door gives a sound and no visible change.
+
+6. After that: saving and loading, Bink, high resolution (sections 3 and 4).
+
+Also learned:
+
+- Scripted runs into play need Space at about 80, 95 and 108 s (two more cutscenes follow the
+  first). Play starts from about 125 s with compiled code.
+- The first mission's hall gives no weapon; the game's own cheat `mpkingoftehmonstars` (typed
+  after T) does.
+- Screenshots must go to `target/` inside the project, so that agents may open them.
 
 ### For recomp_kit (general, made here)
 
@@ -173,3 +245,11 @@ Go on here:
 
 - `win32::rez` (LithTech .REZ reader, with tests), `Game::prepare`, `Game::command_line`,
   `setup::disc_images` (used by `vfs`), `setup::data_track` public.
+
+- DirectInput: EnumObjects and SetDataFormat for keyboard and mouse (`dinput.rs`).
+- The temp folder: GetTempPathA answers the game's folder, and empty .TMP files of earlier
+  runs are removed at the first call.
+- `--background`: the window stays hidden until it is placed on its display.
+- When done: the Direct3D state of the device (one state for the device, not per thread) and
+  DirectMusic.
+- Copying these to recomp_kit needs the user's word.

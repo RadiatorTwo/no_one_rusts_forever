@@ -1072,10 +1072,15 @@ pub(super) fn add_ref(c: &mut Cpu) -> u32 {
 }
 
 pub(super) fn release(c: &mut Cpu) -> u32 {
+    release_with(c, |_| {})
+}
+
+fn release_with(c: &mut Cpu, on_last: impl FnOnce(u32)) -> u32 {
     let o = arg(c, 0);
     let n = mem().rd32(o + 4).saturating_sub(1);
     mem().wr32(o + 4, n);
     if n == 0 {
+        on_last(o);
         free(o);
     }
     n
@@ -1548,6 +1553,128 @@ const KEYBOARD: usize = 0;
 const MOUSE: usize = 1;
 const KM_NAMES: [&str; 2] = ["keyboard", "mouse"];
 
+const DIDFT_RELAXIS: u32 = 1;
+const DIDFT_AXIS: u32 = 3;
+const DIDFT_PSHBUTTON: u32 = 4;
+#[cfg(test)]
+const DIDFT_BUTTON: u32 = 0xc;
+const DIDFT_ANYINSTANCE: u32 = 0xff_ff00;
+/// In a data format: the device need not have this control.
+const DIDFT_OPTIONAL: u32 = 0x8000_0000;
+const DIDF_ABSAXIS: u32 = 1;
+const DIDF_RELAXIS: u32 = 2;
+const GUID_AXES: [[u8; 16]; 3] = [
+    guid(0xa36d_02e0, 0xc9f3, 0x11cf, DI_D4),
+    guid(0xa36d_02e1, 0xc9f3, 0x11cf, DI_D4),
+    guid(0xa36d_02e2, 0xc9f3, 0x11cf, DI_D4),
+];
+const GUID_BUTTON: [u8; 16] = guid(0xa36d_02f0, 0xc9f3, 0x11cf, DI_D4);
+const GUID_KEY: [u8; 16] = guid(0x5572_8220, 0xd33c, 0x11cf, DI_D4);
+
+/// A control of the keyboard or the mouse, as EnumObjects tells it.
+struct KmObject {
+    guid: [u8; 16],
+    /// its place in the device's own state (`km_state`)
+    ofs: u32,
+    /// DIDFT_*, the instance number (a key's DIK code) in bits 8...23
+    ty: u32,
+    name: String,
+}
+
+/// A control a data format asks for (DIOBJECTDATAFORMAT).
+struct Wanted {
+    /// None: any
+    guid: Option<[u8; 16]>,
+    /// its place in the game's data
+    ofs: u32,
+    ty: u32,
+}
+
+/// The device's controls: the keys with a name, or the mouse's axes and buttons.
+fn km_objects(kind: usize) -> Vec<KmObject> {
+    if kind == KEYBOARD {
+        return (0..=255u8)
+            .map(|k| (k, dik_name(k)))
+            .filter(|(_, name)| !name.starts_with("Key "))
+            .map(|(k, name)| km_key(k as u32, name))
+            .collect();
+    }
+    let axes = ["X-axis", "Y-axis", "Wheel"];
+    let axes = (0u32..).zip(axes).map(|(k, name)| KmObject {
+        guid: GUID_AXES[k as usize],
+        ofs: 4 * k,
+        ty: DIDFT_RELAXIS | k << 8,
+        name: name.into(),
+    });
+    let buttons = (0..4).map(|k| KmObject {
+        guid: GUID_BUTTON,
+        ofs: 12 + k,
+        ty: DIDFT_PSHBUTTON | (3 + k) << 8,
+        name: format!("Button {k}"),
+    });
+    axes.chain(buttons).collect()
+}
+
+fn km_key(dik: u32, name: String) -> KmObject {
+    KmObject {
+        guid: GUID_KEY,
+        ofs: dik,
+        ty: DIDFT_PSHBUTTON | dik << 8,
+        name,
+    }
+}
+
+/// The controls a data format asks for: each one's place in the device's own state and in the
+/// game's data. Every control is given once, to the first that fits. None: a control that is
+/// not optional is missing.
+fn km_match(kind: usize, wanted: &[Wanted]) -> Option<Vec<(u32, u32)>> {
+    let mut free = if kind == KEYBOARD {
+        // also the keys without a name here
+        (0..256).map(|k| km_key(k, String::new())).collect()
+    } else {
+        km_objects(kind)
+    };
+    let mut map = Vec::new();
+    for w in wanted {
+        let instance = w.ty & DIDFT_ANYINSTANCE;
+        let found = free.iter().position(|o| {
+            w.guid.is_none_or(|g| g == o.guid)
+                && w.ty & o.ty & 0xff != 0
+                && (instance == DIDFT_ANYINSTANCE || instance == o.ty & DIDFT_ANYINSTANCE)
+        });
+        match found {
+            Some(k) => map.push((free.remove(k).ofs, w.ofs)),
+            None if w.ty & DIDFT_OPTIONAL != 0 => {}
+            None => return None,
+        }
+    }
+    Some(map)
+}
+
+/// The device's own state (256 key bytes or DIMOUSESTATE) in the game's data format.
+fn km_state(kind: usize, native: &[u8], format: Option<&[(u32, u32)]>, out: &mut [u8]) {
+    let Some(format) = format else {
+        let n = out.len().min(native.len());
+        out[..n].copy_from_slice(&native[..n]);
+        return;
+    };
+    out.fill(0);
+    for &(from, to) in format {
+        let (from, to) = (from as usize, to as usize);
+        // the mouse's axes are DWORDs, keys and buttons bytes
+        let n = if kind == MOUSE && from < 12 { 4 } else { 1 };
+        if let Some(o) = out.get_mut(to..to + n) {
+            o.copy_from_slice(&native[from..from + n]);
+        }
+    }
+}
+
+struct KmFormat {
+    size: u32,
+    absolute: bool,
+    map: Vec<(u32, u32)>,
+}
+
 struct KmState {
     /// DIK codes: 0x80 while down
     keys: [u8; 256],
@@ -1555,14 +1682,19 @@ struct KmState {
     dx: i32,
     dy: i32,
     dz: i32,
+    /// Mouse counts since startup for DIDF_ABSAXIS, independent of relative reads.
+    position: [u32; 3],
     buttons: [u8; 4],
-    /// buffered events per device object (its kind, then (offset, data, time)): each has its
+    /// Buffered events per device object (kind, then offset, data, time, sequence). Each has its
     /// own buffer, as in DirectInput (Recoil reads the keyboard through two: one waits for a
     /// key to skip a video, one feeds the game; a shared buffer gave the key to either)
-    events: std::collections::BTreeMap<u32, (usize, std::collections::VecDeque<(u32, u32, u32)>)>,
+    events: std::collections::BTreeMap<u32, (usize, std::collections::VecDeque<[u32; 4]>)>,
     sequence: u32,
     /// SetEventNotification: per device object its kind and the event set at each new input
     notify: std::collections::BTreeMap<u32, (usize, u32)>,
+    /// SetDataFormat: per device object where its controls lie in the game's data (`km_match`);
+    /// none: the device's own order
+    formats: std::collections::BTreeMap<u32, KmFormat>,
 }
 
 static KM: Mutex<KmState> = Mutex::new(KmState {
@@ -1570,22 +1702,41 @@ static KM: Mutex<KmState> = Mutex::new(KmState {
     dx: 0,
     dy: 0,
     dz: 0,
+    position: [0; 3],
     buttons: [0; 4],
     events: std::collections::BTreeMap::new(),
     sequence: 0,
     notify: std::collections::BTreeMap::new(),
+    formats: std::collections::BTreeMap::new(),
 });
 
 /// Room in each device's buffer (more events than that are dropped, oldest first).
 const BUFFER: usize = 256;
 
 fn km_push(s: &mut KmState, kind: usize, ofs: u32, data: u32) {
-    let time = super::kernel32::ms_since_start();
-    for (_, q) in s.events.values_mut().filter(|(k, _)| *k == kind) {
+    // the clock of GetTickCount and timeGetTime: games compare the two
+    let time = super::kernel32::guest_ms();
+    s.sequence = s.sequence.wrapping_add(1);
+    let absolute = if kind == MOUSE && ofs < 12 {
+        let axis = &mut s.position[ofs as usize / 4];
+        *axis = axis.wrapping_add(data);
+        *axis
+    } else {
+        data
+    };
+    for (d, (_, q)) in s.events.iter_mut().filter(|(_, (k, _))| *k == kind) {
+        let (ofs, data) = match s.formats.get(d) {
+            None => (ofs, data),
+            Some(f) => match f.map.iter().find(|(from, _)| *from == ofs) {
+                Some(&(_, to)) => (to, if f.absolute { absolute } else { data }),
+                // a control the game did not ask for
+                None => continue,
+            },
+        };
         if q.len() >= BUFFER {
             q.pop_front();
         }
-        q.push_back((ofs, data, time));
+        q.push_back([ofs, data, time, s.sequence]);
     }
     for &(k, h) in s.notify.values() {
         if k == kind {
@@ -1650,6 +1801,8 @@ pub fn dik_name(dik: u8) -> String {
         0x4a => "Numpad -",
         0x4e => "Numpad +",
         0x53 => "Numpad .",
+        // beside the left Shift on European keyboards
+        0x56 => "<",
         0x9c => "Numpad Enter",
         0x9d => "Right Ctrl",
         0xb5 => "Numpad /",
@@ -1720,8 +1873,8 @@ pub fn button(b: u8, down: bool) {
 /// Raw mouse motion in counts (any thread).
 pub fn motion(dx: i32, dy: i32) {
     let mut s = KM.lock().unwrap();
-    s.dx += dx;
-    s.dy += dy;
+    s.dx = s.dx.wrapping_add(dx);
+    s.dy = s.dy.wrapping_add(dy);
     if dx != 0 {
         km_push(&mut s, MOUSE, 0, dx as u32);
     }
@@ -1733,8 +1886,9 @@ pub fn motion(dx: i32, dy: i32) {
 /// The mouse wheel, in lines.
 pub fn wheel(lines: i32) {
     let mut s = KM.lock().unwrap();
-    s.dz += lines * 120;
-    km_push(&mut s, MOUSE, 8, (lines * 120) as u32);
+    let delta = lines.wrapping_mul(120);
+    s.dz = s.dz.wrapping_add(delta);
+    km_push(&mut s, MOUSE, 8, delta as u32);
 }
 
 // keyboard/mouse device object: vtable, references, kind (KEYBOARD/MOUSE), buffered (0/1)
@@ -1748,13 +1902,22 @@ fn km_create(kind: usize, out: u32) -> u32 {
     m.wr32(d + 4, 1);
     m.wr32(d + KM_KIND, kind as u32);
     m.wr32(d + KM_BUFFERED, 0);
-    KM.lock()
-        .unwrap()
-        .events
+    let mut s = KM.lock().unwrap();
+    s.events
         .insert(d, (kind, std::collections::VecDeque::new()));
+    drop(s);
     m.wr32(out, d);
     pad_log!("CreateDevice: {}", KM_NAMES[kind]);
     DI_OK
+}
+
+fn km_release(c: &mut Cpu) -> u32 {
+    release_with(c, |d| {
+        let mut s = KM.lock().unwrap();
+        s.events.remove(&d);
+        s.notify.remove(&d);
+        s.formats.remove(&d);
+    })
 }
 
 /// EnumDevices for the keyboard and the mouse (DIDEVICEINSTANCEA of DirectX 5); false: the
@@ -1784,6 +1947,90 @@ fn km_enum(c: &mut Cpu, kind: u32, cb: u32, user: u32) -> bool {
     }
     free(ddi);
     go_on
+}
+
+/// EnumObjects(callback, ref, flags: DIDFT_* wanted, 0 all): DIDEVICEOBJECTINSTANCEA of
+/// DirectX 5. LithTech finds every control it binds this way: by number (a key's DIK code), by
+/// GUID (the axes) or by name ("Button 0").
+fn km_enum_objects(c: &mut Cpu) -> u32 {
+    const SIZE: u32 = 0x13c;
+    let (d, cb, user, flags) = (arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3));
+    let p = alloc(SIZE);
+    let m = mem();
+    for o in km_objects(km_kind(d)) {
+        // no control has more (force feedback...) than its type
+        if flags != 0 && flags & o.ty & 0xff == 0 {
+            continue;
+        }
+        m.slice(p, SIZE as usize).fill(0);
+        m.wr32(p, SIZE);
+        m.slice(p + 4, 16).copy_from_slice(&o.guid);
+        m.wr32(p + 0x14, o.ofs);
+        m.wr32(p + 0x18, o.ty);
+        put_cstr(p + 0x20, &o.name, 260);
+        if guest_call(c, cb, &[p, user]) == 0 {
+            break;
+        }
+    }
+    free(p);
+    DI_OK
+}
+
+/// SetDataFormat(DIDATAFORMAT): where the game wants each control in its data.
+fn km_set_data_format(c: &mut Cpu) -> u32 {
+    let (d, f) = (arg(c, 0), arg(c, 1));
+    let m = mem();
+    if f == 0 || f.checked_add(24).is_none() || m.rd32(f) != 24 || m.rd32(f + 4) != 16 {
+        return E_INVALIDARG;
+    }
+    let (flags, size) = (m.rd32(f + 8), m.rd32(f + 12));
+    let (count, list) = (m.rd32(f + 16), m.rd32(f + 20));
+    // No axis flag leaves the mouse in its native relative mode. A game can
+    // install an empty list when the last binding is removed.
+    if !matches!(flags, 0 | DIDF_ABSAXIS | DIDF_RELAXIS)
+        || (count != 0 && list == 0)
+        || count > (u32::MAX - list) / 16
+        || count > size
+    {
+        return E_INVALIDARG;
+    }
+    let kind = km_kind(d);
+    let mut wanted = Vec::new();
+    for k in 0..count {
+        let o = list + k * 16;
+        let (g, ofs, ty) = (m.rd32(o), m.rd32(o + 4), m.rd32(o + 8));
+        let width = if ty & DIDFT_AXIS != 0 { 4 } else { 1 };
+        if ofs.checked_add(width).is_none_or(|end| end > size) || g.checked_add(16).is_none() {
+            return E_INVALIDARG;
+        }
+        wanted.push(Wanted {
+            guid: (g != 0).then(|| guid_at(g)),
+            ofs,
+            ty,
+        });
+    }
+    let map = km_match(kind, &wanted);
+    pad_log!(
+        "SetDataFormat of the {}: {count} controls, {}",
+        KM_NAMES[kind],
+        map.as_ref()
+            .map_or("refused".into(), |v| format!("{} found", v.len()))
+    );
+    let Some(map) = map else {
+        return E_INVALIDARG;
+    };
+    let mut s = KM.lock().unwrap();
+    // Queued offsets only make sense in the format that produced them.
+    if let Some((_, q)) = s.events.get_mut(&d) {
+        q.clear();
+    }
+    let format = KmFormat {
+        size,
+        absolute: flags == DIDF_ABSAXIS,
+        map,
+    };
+    s.formats.insert(d, format);
+    DI_OK
 }
 
 fn km_kind(d: u32) -> usize {
@@ -1843,27 +2090,47 @@ fn km_acquire(c: &mut Cpu) -> u32 {
 }
 
 /// GetDeviceState: the keyboard's 256 key bytes, or DIMOUSESTATE (motion since the last read,
-/// 4 buttons).
+/// 4 buttons), in the game's data format.
 fn km_device_state(c: &mut Cpu) -> u32 {
     // a game may wait for a key without reading messages (Recoil's briefing: Sleep and
     // GetDeviceData)
     super::user32::poll_input();
+    km_read_state(c)
+}
+
+fn km_read_state(c: &mut Cpu) -> u32 {
     let (d, size, out) = (arg(c, 0), arg(c, 1) as usize, arg(c, 2));
-    let m = mem();
+    let kind = km_kind(d);
     let mut s = KM.lock().unwrap();
-    if km_kind(d) == KEYBOARD {
-        let n = size.min(256);
-        m.slice(out, n).copy_from_slice(&s.keys[..n]);
-    } else {
-        let mut st = [0u8; 16];
-        st[0..4].copy_from_slice(&s.dx.to_le_bytes());
-        st[4..8].copy_from_slice(&s.dy.to_le_bytes());
-        st[8..12].copy_from_slice(&s.dz.to_le_bytes());
-        st[12..16].copy_from_slice(&s.buttons);
-        (s.dx, s.dy, s.dz) = (0, 0, 0);
-        let n = size.min(16);
-        m.slice(out, n).copy_from_slice(&st[..n]);
+    if s.formats.get(&d).is_some_and(|f| f.size as usize != size)
+        || (size != 0 && out == 0)
+        || out.checked_add(size as u32).is_none()
+    {
+        return E_INVALIDARG;
     }
+    let mut native = [0u8; 256];
+    if kind == KEYBOARD {
+        native = s.keys;
+    } else {
+        let axes = if s.formats.get(&d).is_some_and(|f| f.absolute) {
+            s.position
+        } else {
+            let delta = [s.dx as u32, s.dy as u32, s.dz as u32];
+            (s.dx, s.dy, s.dz) = (0, 0, 0);
+            delta
+        };
+        for (k, v) in axes.into_iter().enumerate() {
+            native[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        native[12..16].copy_from_slice(&s.buttons);
+    }
+    let native = if kind == KEYBOARD {
+        &native[..]
+    } else {
+        &native[..16]
+    };
+    let format = s.formats.get(&d).map(|f| f.map.as_slice());
+    km_state(kind, native, format, mem().slice(out, size));
     DI_OK
 }
 
@@ -1873,24 +2140,23 @@ fn km_device_data(c: &mut Cpu) -> u32 {
     // a game may wait for a key without reading messages (Recoil's briefing: Sleep and
     // GetDeviceData)
     super::user32::poll_input();
+    km_read_data(c)
+}
+
+fn km_read_data(c: &mut Cpu) -> u32 {
     let (d, size, out, count_p, flags) = (arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4));
     let m = mem();
     let want = m.rd32(count_p) as usize;
     let mut s = KM.lock().unwrap();
-    let KmState {
-        events, sequence, ..
-    } = &mut *s;
-    let Some((_, q)) = events.get_mut(&d) else {
+    let Some((_, q)) = s.events.get_mut(&d) else {
         m.wr32(count_p, 0);
         return DI_OK;
     };
     let n = want.min(q.len());
-    for k in 0..n {
-        let (ofs, data, time) = q[k];
-        *sequence += 1;
-        if out != 0 {
+    if out != 0 {
+        for (k, event) in q.iter().take(n).enumerate() {
             let p = out + k as u32 * size.max(16);
-            for (j, v) in [ofs, data, time, *sequence].into_iter().enumerate() {
+            for (j, &v) in event.iter().enumerate() {
                 m.wr32(p + 4 * j as u32, v);
             }
         }
@@ -1905,16 +2171,16 @@ fn km_device_data(c: &mut Cpu) -> u32 {
 static KM_DEVICE: &[Import] = &[
     ("IDirectInputDevice2A::QueryInterface", 3, dev_query),
     ("IDirectInputDevice2A::AddRef", 1, add_ref),
-    ("IDirectInputDevice2A::Release", 1, release),
+    ("IDirectInputDevice2A::Release", 1, km_release),
     ("IDirectInputDevice2A::GetCapabilities", 2, km_capabilities),
-    ("IDirectInputDevice2A::EnumObjects", 4, ok),
+    ("IDirectInputDevice2A::EnumObjects", 4, km_enum_objects),
     ("IDirectInputDevice2A::GetProperty", 3, km_get_property),
     ("IDirectInputDevice2A::SetProperty", 3, km_set_property),
     ("IDirectInputDevice2A::Acquire", 1, km_acquire),
     ("IDirectInputDevice2A::Unacquire", 1, ok),
     ("IDirectInputDevice2A::GetDeviceState", 3, km_device_state),
     ("IDirectInputDevice2A::GetDeviceData", 5, km_device_data),
-    ("IDirectInputDevice2A::SetDataFormat", 2, ok),
+    ("IDirectInputDevice2A::SetDataFormat", 2, km_set_data_format),
     (
         "IDirectInputDevice2A::SetEventNotification",
         2,
@@ -1959,6 +2225,266 @@ mod tests {
             buttons,
             stick: [x, 0.0, 0.0, 0.0],
             ..Pad::default()
+        }
+    }
+
+    /// LithTech's own format (NOLF): one DWORD for each control it has bound, in the order of
+    /// its list, each with the GUID and type EnumObjects told.
+    #[test]
+    fn format_of_the_games_own_order() {
+        let find = |kind, name: &str| {
+            km_objects(kind)
+                .into_iter()
+                .find(|o| o.name == name)
+                .unwrap()
+        };
+        let wanted = |o: KmObject, ofs| Wanted {
+            guid: Some(o.guid),
+            ofs,
+            ty: o.ty,
+        };
+        let keys = [
+            wanted(find(KEYBOARD, "S"), 0),
+            wanted(find(KEYBOARD, "W"), 4),
+            wanted(find(KEYBOARD, "Left"), 8),
+        ];
+        assert_eq!(
+            km_match(KEYBOARD, &keys),
+            Some(vec![(0x1f, 0), (0x11, 4), (0xcb, 8)])
+        );
+        let mouse = [
+            wanted(find(MOUSE, "Button 1"), 0),
+            wanted(find(MOUSE, "Y-axis"), 4),
+            wanted(find(MOUSE, "X-axis"), 8),
+        ];
+        assert_eq!(km_match(MOUSE, &mouse), Some(vec![(13, 0), (4, 4), (0, 8)]));
+    }
+
+    /// c_dfDIKeyboard and c_dfDIMouse, as in dinput.lib, are the devices' own order.
+    #[test]
+    fn standard_formats_change_nothing() {
+        let keys: Vec<Wanted> = (0..256)
+            .map(|k| Wanted {
+                guid: Some(GUID_KEY),
+                ofs: k,
+                ty: DIDFT_OPTIONAL | DIDFT_BUTTON | k << 8,
+            })
+            .collect();
+        let same: Vec<(u32, u32)> = (0..256).map(|k| (k, k)).collect();
+        assert_eq!(km_match(KEYBOARD, &keys), Some(same));
+
+        let any = |guid, ofs, ty| Wanted {
+            guid,
+            ofs,
+            ty: ty | DIDFT_ANYINSTANCE,
+        };
+        let mouse = [
+            any(Some(GUID_AXES[0]), 0, DIDFT_AXIS),
+            any(Some(GUID_AXES[1]), 4, DIDFT_AXIS),
+            any(Some(GUID_AXES[2]), 8, DIDFT_OPTIONAL | DIDFT_AXIS),
+            any(None, 12, DIDFT_BUTTON),
+            any(None, 13, DIDFT_BUTTON),
+            any(None, 14, DIDFT_OPTIONAL | DIDFT_BUTTON),
+            any(None, 15, DIDFT_OPTIONAL | DIDFT_BUTTON),
+        ];
+        let same = [0, 4, 8, 12, 13, 14, 15].map(|k| (k, k)).to_vec();
+        assert_eq!(km_match(MOUSE, &mouse), Some(same));
+    }
+
+    /// A control the device lacks: left out when optional, else the format is refused.
+    #[test]
+    fn format_with_a_missing_control() {
+        let slider = |ty| Wanted {
+            guid: Some(guid(0xa36d_02e4, 0xc9f3, 0x11cf, DI_D4)),
+            ofs: 0,
+            ty: ty | DIDFT_AXIS | DIDFT_ANYINSTANCE,
+        };
+        assert_eq!(km_match(MOUSE, &[slider(DIDFT_OPTIONAL)]), Some(vec![]));
+        assert_eq!(km_match(MOUSE, &[slider(0)]), None);
+    }
+
+    /// Games bind by name and by number: both must name one control only.
+    #[test]
+    fn objects_are_told_apart() {
+        for kind in [KEYBOARD, MOUSE] {
+            let all = km_objects(kind);
+            let names: std::collections::BTreeSet<_> = all.iter().map(|o| &o.name).collect();
+            let numbers: std::collections::BTreeSet<_> = all.iter().map(|o| o.ty >> 8).collect();
+            assert_eq!(names.len(), all.len());
+            assert_eq!(numbers.len(), all.len());
+        }
+        let w = km_objects(KEYBOARD);
+        let w = w.iter().find(|o| o.name == "W").unwrap();
+        assert_eq!((w.ofs, w.ty >> 8), (0x11, 0x11));
+    }
+
+    #[test]
+    fn state_in_the_games_format() {
+        let mut native = [0u8; 256];
+        native[0x11] = 0x80;
+        let mut out = [0xffu8; 8];
+        km_state(KEYBOARD, &native, Some(&[(0x1f, 0), (0x11, 4)]), &mut out);
+        assert_eq!(out, [0, 0, 0, 0, 0x80, 0, 0, 0]);
+        // the mouse's axes are DWORDs
+        let mut native = [0u8; 16];
+        native[4..8].copy_from_slice(&(-3i32).to_le_bytes());
+        native[13] = 0x80;
+        km_state(MOUSE, &native, Some(&[(4, 0), (13, 4)]), &mut out);
+        assert_eq!(out, [0xfd, 0xff, 0xff, 0xff, 0x80, 0, 0, 0]);
+        // no format set: the device's own order
+        km_state(MOUSE, &native, None, &mut out);
+        assert_eq!(out, native[..8]);
+    }
+
+    // A guest stack, a DIDATAFORMAT and two DIOBJECTDATAFORMATs. The game places
+    // even byte-sized controls four bytes apart.
+    fn with_device(kind: usize, test: impl FnOnce(&mut Cpu, u32, u32)) {
+        // Input is broadcast to all devices of a kind.
+        static SERIAL: Mutex<()> = Mutex::new(());
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::platform::reserve_memory();
+        let m = mem();
+        let mut c = Cpu::new(m);
+        let stack = alloc(0x100);
+        c.r[recomp::rt::ESP] = stack;
+        let f = stack + 0x20;
+        let list = f + 24;
+        assert_eq!(km_create(kind, stack + 4), DI_OK);
+        m.wr32(stack + 8, f);
+        let types = if kind == KEYBOARD {
+            [DIDFT_PSHBUTTON | 0x1f00, DIDFT_PSHBUTTON | 0x1100]
+        } else {
+            [DIDFT_PSHBUTTON | 0x300, DIDFT_RELAXIS]
+        };
+        let words = [24, 16, 2, 8, 2, list, 0, 0, types[0], 0, 0, 4, types[1], 0];
+        for (i, word) in words.into_iter().enumerate() {
+            m.wr32(f + 4 * i as u32, word);
+        }
+        test(&mut c, stack, f);
+        free(stack);
+    }
+
+    #[test]
+    fn invalid_formats_leave_the_previous_mapping_intact() {
+        for kind in [KEYBOARD, MOUSE] {
+            with_device(kind, |c, stack, f| {
+                let m = mem();
+                let d = arg(c, 0);
+                assert_eq!(km_set_data_format(c), DI_OK);
+                for (field, bad) in [
+                    (0, 16),
+                    (4, 12),
+                    (8, 3),
+                    (8, 0x80),
+                    (12, 0),
+                    (16, u32::MAX),
+                    (20, 0),
+                    (24 + 4, 8),
+                    (24 + 16 + 4, u32::MAX),
+                ] {
+                    let old = m.rd32(f + field);
+                    m.wr32(f + field, bad);
+                    assert_eq!(km_set_data_format(c), E_INVALIDARG, "field {field} = {bad}");
+                    m.wr32(f + field, old);
+                }
+                // A DWORD axis at offset 5 crosses the end of the eight bytes.
+                if kind == MOUSE {
+                    m.wr32(f + 24 + 16 + 4, 5);
+                    assert_eq!(km_set_data_format(c), E_INVALIDARG);
+                }
+                m.wr32(stack + 8, 4);
+                m.wr32(stack + 12, stack + 0x80);
+                assert_eq!(km_read_state(c), E_INVALIDARG);
+                let from = if kind == KEYBOARD { 0x11 } else { 0 };
+                km_push(&mut KM.lock().unwrap(), kind, from, 7);
+                assert_eq!(KM.lock().unwrap().events[&d].1.back().unwrap()[0], 4);
+                assert_eq!(KM_DEVICE[2].2(c), 0);
+            });
+        }
+    }
+
+    #[test]
+    fn absolute_mouse_counts_persist_and_relative_counts_are_consumed() {
+        with_device(MOUSE, |c, stack, f| {
+            let m = mem();
+            let out = stack + 0x80;
+            let start = KM.lock().unwrap().position[0];
+            for mode in [DIDF_ABSAXIS, DIDF_RELAXIS] {
+                m.wr32(stack + 8, f);
+                m.wr32(f + 8, mode);
+                assert_eq!(km_set_data_format(c), DI_OK);
+                assert_eq!(km_acquire(c), DI_OK);
+                motion(9, 0);
+                motion(-3, 0);
+                let expected = if mode == DIDF_ABSAXIS { start.wrapping_add(6) } else { 6 };
+                let last = KM.lock().unwrap().events[&arg(c, 0)].1[1];
+                assert_eq!(last[1], if mode == DIDF_ABSAXIS { expected } else { (-3i32) as u32 });
+                m.wr32(stack + 8, 8);
+                m.wr32(stack + 12, out);
+                assert_eq!(km_read_state(c), DI_OK);
+                assert_eq!(m.rd32(out + 4), expected);
+                assert_eq!(km_read_state(c), DI_OK);
+                assert_eq!(m.rd32(out + 4), if mode == DIDF_ABSAXIS { expected } else { 0 });
+            }
+            assert_eq!(KM_DEVICE[2].2(c), 0);
+        });
+    }
+
+    #[test]
+    fn buffered_game_format_and_final_release() {
+        for kind in [KEYBOARD, MOUSE] {
+            with_device(kind, |c, stack, _| {
+                let d = arg(c, 0);
+                let (from, unbound, data) = if kind == KEYBOARD {
+                    (0x11, 0x20, 0x80)
+                } else {
+                    (0, 4, (-3i32) as u32)
+                };
+                km_push(&mut KM.lock().unwrap(), kind, from, 1);
+                assert_eq!(km_set_data_format(c), DI_OK);
+                {
+                    let mut s = KM.lock().unwrap();
+                    km_push(&mut s, kind, unbound, 1);
+                    km_push(&mut s, kind, from, data);
+                    km_push(&mut s, kind, if kind == KEYBOARD { from } else { 12 }, 0);
+                }
+                let m = mem();
+                let (out, count) = (stack + 0x80, stack + 0x70);
+                m.wr32(stack + 8, 16);
+                m.wr32(stack + 12, out);
+                m.wr32(stack + 16, count);
+                let mut peeked = None;
+                for peek in [1, 0] {
+                    m.wr32(stack + 20, peek);
+                    m.wr32(count, 4);
+                    assert_eq!(km_read_data(c), DI_OK);
+                    assert_eq!(m.rd32(count), 2);
+                    assert_eq!((m.rd32(out), m.rd32(out + 4)), (4, data));
+                    assert_eq!(m.rd32(out + 16), if kind == KEYBOARD { 4 } else { 0 });
+                    assert_eq!(m.rd32(out + 20), 0);
+                    // A peek must preserve the timestamps and sequence numbers too.
+                    let bytes = m.slice(out, 32).to_vec();
+                    if let Some(first) = peeked.replace(bytes.clone()) {
+                        assert_eq!(first, bytes);
+                    }
+                }
+                assert!(KM.lock().unwrap().events[&d].1.is_empty());
+                m.wr32(stack + 8, 123);
+                assert_eq!(km_set_event_notification(c), DI_OK);
+                assert_eq!(add_ref(c), 2);
+                assert_eq!(KM_DEVICE[2].2(c), 1);
+                let registered = || {
+                    let s = KM.lock().unwrap();
+                    [
+                        s.events.contains_key(&d),
+                        s.notify.contains_key(&d),
+                        s.formats.contains_key(&d),
+                    ]
+                };
+                assert_eq!(registered(), [true; 3]);
+                assert_eq!(KM_DEVICE[2].2(c), 0);
+                assert_eq!(registered(), [false; 3]);
+            });
         }
     }
 

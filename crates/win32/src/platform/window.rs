@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::Duration;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -1780,33 +1780,52 @@ impl App {
             .or_else(super::display::chosen);
         // --background (tests): on a monitor other than the main one, not activated
         let background = crate::splash::background();
-        let away = background.then(|| other_monitor(el)).flatten();
         let attrs = Window::default_attributes().with_title(title);
         // fullscreen takes the focus: in the background a window of the monitor's size instead
         let full = super::display::fullscreen();
-        let size = match &away {
-            Some(m) if full && size.is_none() => Some((m.size().width, m.size().height)),
-            _ => size,
+        let placement = if background {
+            let main = el.primary_monitor();
+            let screens: Vec<_> = el
+                .available_monitors()
+                .map(|m| Screen {
+                    primary: main.as_ref().map(|p| p == &m),
+                    origin: m.position(),
+                    size: m.size(),
+                    scale: m.scale_factor(),
+                })
+                .collect();
+            background_placement(&screens, size, full)
+        } else {
+            None
         };
         let attrs = attrs.with_fullscreen(
-            (full && !background).then_some(winit::window::Fullscreen::Borderless(away.clone())),
+            (full && !background).then_some(winit::window::Fullscreen::Borderless(None)),
         );
-        let attrs = match size {
-            Some((w, h)) => attrs.with_inner_size(winit::dpi::PhysicalSize::new(w, h)),
-            None => attrs.with_inner_size(LogicalSize::new(1280.0, 960.0)),
-        };
-        let attrs = match &away {
-            Some(m) => {
-                let (p, s) = (m.position(), m.size());
-                let (w, h) = size.unwrap_or((1280, 960));
-                let x = p.x + (s.width as i32 - w as i32).max(0) / 2;
-                let y = p.y + (s.height as i32 - h as i32).max(0) / 2;
-                attrs.with_position(PhysicalPosition::new(x, y))
-            }
-            None => attrs,
+        let attrs = match placement {
+            // On Windows winit shows the window at CW_USEDEFAULT before
+            // applying its size and position. Keep it hidden until then.
+            Some((pos, pixels)) => attrs
+                .with_visible(!cfg!(windows))
+                .with_inner_size(pixels)
+                .with_position(pos),
+            None => match size {
+                Some((w, h)) => attrs.with_inner_size(PhysicalSize::new(w, h)),
+                None => attrs.with_inner_size(DEFAULT_WINDOW_SIZE),
+            },
         };
         let attrs = attrs.with_active(!background);
         let (win, gl) = Gl::new(el, attrs);
+        #[cfg(windows)]
+        if let Some((pos, pixels)) = placement {
+            // Moving between displays can trigger WM_DPICHANGED during creation.
+            if win.inner_size() != pixels {
+                let _ = win.request_inner_size(pixels);
+            }
+            if win.outer_position().ok() != Some(pos) {
+                win.set_outer_position(pos);
+            }
+            win.set_visible(true);
+        }
         // to the front, while our start window still has the foreground (Windows lets only the
         // foreground's process bring a window forward)
         if !background {
@@ -2064,7 +2083,8 @@ impl ApplicationHandler for App {
     }
 }
 
-/// Windows virtual-key code and set-1 scan code for a key.
+/// Windows virtual-key code and set-1 scan code for a key. Where both would be
+/// identical, keep the extended prefix in bit 7 for DirectInput and recordings.
 fn vk_of(k: KeyCode) -> Option<(u8, u8)> {
     use KeyCode::*;
     let letters = [
@@ -2105,14 +2125,16 @@ fn vk_of(k: KeyCode) -> Option<(u8, u8)> {
     Some(match k {
         Escape => (0x1b, 0x01),
         Enter => (0x0d, 0x1c),
-        NumpadEnter => (0x0d, 0x1c),
+        NumpadEnter => (0x0d, 0x9c),
         Space => (0x20, 0x39),
         Tab => (0x09, 0x0f),
         Backspace => (0x08, 0x0e),
         ShiftLeft => (0x10, 0x2a),
         ShiftRight => (0x10, 0x36),
-        ControlLeft | ControlRight => (0x11, 0x1d),
-        AltLeft | AltRight => (0x12, 0x38),
+        ControlLeft => (0x11, 0x1d),
+        ControlRight => (0x11, 0x9d),
+        AltLeft => (0x12, 0x38),
+        AltRight => (0x12, 0xb8),
         ArrowLeft => (0x25, 0x4b),
         ArrowUp => (0x26, 0x48),
         ArrowRight => (0x27, 0x4d),
@@ -2144,15 +2166,118 @@ fn vk_of(k: KeyCode) -> Option<(u8, u8)> {
     })
 }
 
-/// A monitor other than the main one (--background), none with only one.
-fn other_monitor(el: &ActiveEventLoop) -> Option<winit::monitor::MonitorHandle> {
-    let main = el.primary_monitor();
-    el.available_monitors().find(|m| Some(m) != main.as_ref())
+const DEFAULT_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 960.0);
+
+/// Desktop coordinates and dimensions are physical pixels. Only the default
+/// window size is logical, so convert it on the target display.
+struct Screen {
+    primary: Option<bool>,
+    origin: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    scale: f64,
+}
+
+fn background_placement(
+    screens: &[Screen],
+    size: Option<(u32, u32)>,
+    full: bool,
+) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>)> {
+    if screens.len() < 2 {
+        return None;
+    }
+    // Windows puts the primary display at the desktop origin. Use that
+    // convention only when the platform doesn't identify the primary.
+    let screen = screens
+        .iter()
+        .find(|s| !s.primary.unwrap_or(s.origin == PhysicalPosition::new(0, 0)))?;
+    let size = match size {
+        Some((w, h)) => PhysicalSize::new(w, h),
+        None if full => screen.size,
+        None => DEFAULT_WINDOW_SIZE.to_physical(screen.scale),
+    };
+    let x = screen.origin.x + (screen.size.width.saturating_sub(size.width) / 2) as i32;
+    let y = screen.origin.y + (screen.size.height.saturating_sub(size.height) / 2) as i32;
+    Some((PhysicalPosition::new(x, y), size))
 }
 
 #[cfg(test)]
 mod tests {
     use super::fit_as;
+
+    #[test]
+    fn background_uses_the_other_displays_origin_and_scale() {
+        use super::{PhysicalPosition, PhysicalSize, Screen, background_placement};
+
+        let mut screens = [
+            Screen {
+                primary: None,
+                origin: PhysicalPosition::new(0, 0),
+                size: PhysicalSize::new(2560, 1440),
+                scale: 1.0,
+            },
+            Screen {
+                primary: None,
+                origin: PhysicalPosition::new(-2560, -180),
+                size: PhysicalSize::new(2560, 1440),
+                scale: 1.25,
+            },
+        ];
+        assert_eq!(background_placement(&screens[1..], None, false), None);
+        assert_eq!(
+            background_placement(&screens, None, false),
+            Some((
+                PhysicalPosition::new(-2080, -60),
+                PhysicalSize::new(1600, 1200)
+            ))
+        );
+        screens[0].primary = Some(true);
+        screens[1].primary = Some(false);
+        screens.reverse();
+        assert_eq!(
+            background_placement(&screens, Some((1280, 960)), false),
+            Some((
+                PhysicalPosition::new(-1920, 60),
+                PhysicalSize::new(1280, 960)
+            ))
+        );
+        assert_eq!(
+            background_placement(&screens, None, true),
+            Some((screens[0].origin, screens[0].size))
+        );
+    }
+
+    #[test]
+    fn extended_keys_round_trip_and_keep_their_windows_codes() {
+        use super::{key_by_name, key_name, vk_of};
+        use crate::platform::dinput::dik;
+        use crate::platform::record::Recorder;
+        use crate::platform::user32::key_lparam;
+
+        for (plain, extended, vk, scan) in [
+            ("Ctrl", "ControlRight", 0x11, 0x1d),
+            ("Alt", "AltRight", 0x12, 0x38),
+            ("Enter", "NumpadEnter", 0x0d, 0x1c),
+        ] {
+            assert_eq!(key_by_name(plain).and_then(vk_of), Some((vk, scan)));
+            let (v, s) = key_by_name(extended).and_then(vk_of).unwrap();
+            assert_eq!(v, vk);
+            assert_eq!(dik(vk, scan), scan);
+            assert_eq!(dik(v, s), scan | 0x80);
+            assert_eq!(key_name(v, s).as_deref(), Some(extended));
+            let lp = 1 | (scan as u32) << 16;
+            for code in [scan, s] {
+                assert_eq!(key_lparam(code, true, false), lp);
+                assert_eq!(key_lparam(code, true, true), lp | 1 << 30);
+                assert_eq!(key_lparam(code, false, false), lp | 3 << 30);
+            }
+            let mut recorder = Recorder::default();
+            let key = |scan, down| super::Input::Key { vk, scan, down, repeat: false };
+            assert!(recorder.event(&key(scan, true), 10).is_empty());
+            assert!(recorder.event(&key(s, true), 20).is_empty());
+            assert_eq!(recorder.event(&key(scan, false), 30), [format!("10:{plain}*20")]);
+            assert_eq!(recorder.event(&key(s, false), 50), [format!("20:{extended}*30")]);
+        }
+    }
 
     #[test]
     fn a_frame_fits_the_window_by_any_factor_or_a_whole_one() {

@@ -28,7 +28,7 @@ const VFW_E_NOT_FOUND: u32 = 0x8004_0216;
 const EC_COMPLETE: u32 = 1;
 
 /// A GUID as its 16 bytes in memory.
-const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
+pub(super) const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
     let (a, b, c) = (d1.to_le_bytes(), d2.to_le_bytes(), d3.to_le_bytes());
     [
         a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d4[0], d4[1], d4[2], d4[3], d4[4], d4[5],
@@ -108,11 +108,11 @@ fn complete(g: &mut Graph) {
     }
 }
 
-fn read_guid(p: u32) -> [u8; 16] {
+pub(super) fn read_guid(p: u32) -> [u8; 16] {
     mem().slice(p, 16).try_into().unwrap()
 }
 
-fn wide_str(p: u32) -> String {
+pub(super) fn wide_str(p: u32) -> String {
     let m = mem();
     (0..)
         .map(|i| m.rd16(p + 2 * i))
@@ -128,6 +128,9 @@ fn wide_str(p: u32) -> String {
 fn co_create_instance(c: &mut Cpu) -> u32 {
     let (clsid, iid, out) = (read_guid(arg(c, 0)), arg(c, 3), arg(c, 4));
     mem().wr32(out, 0);
+    if let Some(result) = super::dmusic::create(clsid, iid, out) {
+        return result;
+    }
     if clsid == super::dplay::CLSID_DIRECTPLAY {
         return super::dplay::create(iid, out);
     }

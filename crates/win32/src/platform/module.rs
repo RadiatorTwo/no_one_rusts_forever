@@ -88,9 +88,13 @@ pub fn seeds() -> Vec<(u32, String)> {
 
 /// A game DLL by file name (with or without folder or `.dll`, any case).
 pub fn module(name: &str) -> Option<&'static Module> {
+    find_module(MODULES.get()?, name)
+}
+
+fn find_module<'a>(modules: &'a [Module], name: &str) -> Option<&'a Module> {
     let file = name.rsplit(['\\', '/']).next().unwrap_or(name);
     let has_ext = file.rsplit_once('.').is_some_and(|(_, e)| !e.is_empty());
-    MODULES.get()?.iter().find(|m| {
+    modules.iter().find(|m| {
         if has_ext {
             m.file.eq_ignore_ascii_case(file)
         } else {
@@ -99,6 +103,23 @@ pub fn module(name: &str) -> Option<&'static Module> {
                 .is_some_and(|(s, _)| s.eq_ignore_ascii_case(file))
         }
     })
+}
+
+#[test]
+fn extracted_modules_match_by_file_name() {
+    let modules = [Module {
+        file: "client.dll",
+        base: 0,
+        entry: 0,
+        exports: Vec::new(),
+        ordinals: Vec::new(),
+        attached: AtomicBool::new(false),
+        imports: Vec::new(),
+    }];
+    for path in [r"C:\WINDOWS\TEMP\CLIENT.DLL", "C:/Temp/client", "client.dll"] {
+        assert!(find_module(&modules, path).is_some());
+    }
+    assert!(find_module(&modules, r"C:\WINDOWS\TEMP\client.tmp").is_none());
 }
 
 /// The game DLL at `base`.

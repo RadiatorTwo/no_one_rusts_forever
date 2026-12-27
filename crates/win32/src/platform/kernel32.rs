@@ -17,7 +17,9 @@ const INVALID_HANDLE: u32 = 0xffff_ffff;
 pub(crate) const WAIT_TIMEOUT: u32 = 0x102;
 const INFINITE: u32 = 0xffff_ffff;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_INVALID_PARAMETER: u32 = 87;
 
 // ---- kernel objects -----------------------------------------------------------------------------
 
@@ -1857,8 +1859,25 @@ fn inside(root: &std::path::Path, p: &std::path::Path) -> bool {
     false
 }
 
+/// The ANSI file APIs reject both NULL and "" before resolving a path. Resolving
+/// an empty name here would operate on the game directory itself.
+fn file_name(p: u32) -> Option<String> {
+    if p == 0 || mem().rd8(p) == 0 {
+        set_last_error(ERROR_PATH_NOT_FOUND);
+        return None;
+    }
+    Some(cstr(p))
+}
+
+fn optional_name(p: u32) -> String {
+    if p == 0 { String::new() } else { cstr(p) }
+}
+
 fn create_file(c: &mut Cpu) -> u32 {
-    let (name, access, disp) = (cstr(arg(c, 0)), arg(c, 1), arg(c, 4));
+    let Some(name) = file_name(arg(c, 0)) else {
+        return INVALID_HANDLE;
+    };
+    let (access, disp) = (arg(c, 1), arg(c, 4));
     let write = access & 0x4000_0000 != 0;
     let path = match vfs::resolve(&name) {
         Place::Host(p) => p,
@@ -1995,7 +2014,10 @@ fn write_find_data(p: u32, e: &FindEntry) {
 }
 
 fn find_first_file(c: &mut Cpu) -> u32 {
-    let (pattern, data) = (cstr(arg(c, 0)), arg(c, 1));
+    let Some(pattern) = file_name(arg(c, 0)) else {
+        return INVALID_HANDLE;
+    };
+    let data = arg(c, 1);
     let (dir, mask) = match pattern.rfind(['\\', '/']) {
         Some(k) => (&pattern[..k + 1], &pattern[k + 1..]),
         None => ("", pattern.as_str()),
@@ -2110,7 +2132,11 @@ fn find_close(c: &mut Cpu) -> u32 {
 /// OpenFile(name, OFSTRUCT*, style): only the question whether a file is there (OF_EXIST,
 /// 0x4000: the file is not left open; any handle but HFILE_ERROR says yes).
 fn open_file(c: &mut Cpu) -> u32 {
-    let (name, of, style) = (cstr(arg(c, 0)), arg(c, 1), arg(c, 2));
+    let Some(name) = file_name(arg(c, 0)) else {
+        set_last_error(13); // ERROR_INVALID_DATA
+        return INVALID_HANDLE;
+    };
+    let (of, style) = (arg(c, 1), arg(c, 2));
     if style & 0x4000 == 0 {
         log!("warn: OpenFile({name}, style {style:#x}): only OF_EXIST is supported");
         set_last_error(ERROR_FILE_NOT_FOUND);
@@ -2138,7 +2164,9 @@ fn open_file(c: &mut Cpu) -> u32 {
 }
 
 fn get_file_attributes(c: &mut Cpu) -> u32 {
-    let path = cstr(arg(c, 0));
+    let Some(path) = file_name(arg(c, 0)) else {
+        return INVALID_HANDLE;
+    };
     let host = match vfs::resolve(&path) {
         Place::Host(p) => p,
         Place::Image { disc, path } => {
@@ -2185,19 +2213,59 @@ fn get_current_directory(c: &mut Cpu) -> u32 {
     put_cstr(buf, dir, n)
 }
 
-/// GetTempPathA(n, buf): the game's folder, with a backslash (Recoil writes its gamez.err and
-/// gamez.out there when the current folder cannot be written).
+/// GetTempPathA(n, buf): the guest's Windows temp folder. The normal path resolver
+/// keeps it in the writable tree, separate from the installed DLLs.
 fn get_temp_path(c: &mut Cpu) -> u32 {
+    static FIRST: std::sync::Once = std::sync::Once::new();
     let (n, buf) = (arg(c, 0), arg(c, 1));
-    let dir = format!("{}\\", crate::game::id().install_dir.trim_end_matches('\\'));
+    let dir = format!("{WINDOWS_DIR}\\TEMP\\");
     if dir.len() as u32 >= n {
         return dir.len() as u32 + 1;
     }
+    if buf == 0 {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let path = host_path(&dir);
+    // Check the directory itself, including any existing link or CD fallback.
+    if !inside_game(&path.join("file")) || std::fs::create_dir_all(&path).is_err() {
+        log!("GetTempPathA: cannot create a writable folder at {}", path.display());
+        set_last_error(5); // ERROR_ACCESS_DENIED
+        return 0;
+    }
+    // The game makes a temporary file at every start and leaves it empty: the empty ones
+    // of earlier runs go, once per run, before this run makes its own.
+    FIRST.call_once(|| clear_empty_temp_files(&path));
     put_cstr(buf, &dir, n)
+}
+
+/// Removes the empty `.TMP` files (any case) directly in `dir`: a file that is not empty,
+/// any other name, a folder and anything in a sub-folder stay. A file in use is kept.
+fn clear_empty_temp_files(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let is_tmp = name
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".tmp");
+        // `file_type` does not follow links, so a link to a file elsewhere is not removed.
+        let empty_file = entry.file_type().is_ok_and(|t| t.is_file())
+            && entry.metadata().is_ok_and(|m| m.len() == 0);
+        if is_tmp && empty_file {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// SetCurrentDirectoryA: relative paths stay the game folder's.
 fn set_current_directory(c: &mut Cpu) -> u32 {
+    if arg(c, 0) == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     if super::trace_api() {
         log!("SetCurrentDirectoryA {}", cstr(arg(c, 0)));
     }
@@ -2206,7 +2274,11 @@ fn set_current_directory(c: &mut Cpu) -> u32 {
 
 /// GetFullPathNameA(name, n, buf, &file part).
 fn get_full_path_name(c: &mut Cpu) -> u32 {
-    let (name, n, buf, part) = (cstr(arg(c, 0)), arg(c, 1), arg(c, 2), arg(c, 3));
+    let Some(name) = file_name(arg(c, 0)) else {
+        set_last_error(123); // ERROR_INVALID_NAME
+        return 0;
+    };
+    let (n, buf, part) = (arg(c, 1), arg(c, 2), arg(c, 3));
     let full = if name.len() >= 2 && name.as_bytes()[1] == b':' {
         name.clone()
     } else if let Some(rest) = name.strip_prefix(['\\', '/']) {
@@ -2230,7 +2302,10 @@ fn get_full_path_name(c: &mut Cpu) -> u32 {
 }
 
 fn create_directory(c: &mut Cpu) -> u32 {
-    let p = host_path(&cstr(arg(c, 0)));
+    let Some(name) = file_name(arg(c, 0)) else {
+        return 0;
+    };
+    let p = host_path(&name);
     if p.exists() {
         set_last_error(183); // ERROR_ALREADY_EXISTS
         return 0;
@@ -2241,7 +2316,9 @@ fn create_directory(c: &mut Cpu) -> u32 {
 /// DeleteFileA: only inside the game folder (a name found in the CD's top folder, the parent,
 /// is never deleted).
 fn delete_file(c: &mut Cpu) -> u32 {
-    let name = cstr(arg(c, 0));
+    let Some(name) = file_name(arg(c, 0)) else {
+        return 0;
+    };
     let path = host_path(&name);
     if !inside_game(&path) {
         log!(
@@ -2261,7 +2338,10 @@ fn delete_file(c: &mut Cpu) -> u32 {
 
 /// CopyFileA(from, to, fail if it exists): only into the game folder.
 fn copy_file(c: &mut Cpu) -> u32 {
-    let (from, to) = (host_path(&cstr(arg(c, 0))), host_path(&cstr(arg(c, 1))));
+    let Some((from, to)) = file_name(arg(c, 0)).zip(file_name(arg(c, 1))) else {
+        return 0;
+    };
+    let (from, to) = (host_path(&from), host_path(&to));
     if !inside_game(&to) {
         log!(
             "CopyFileA {}: outside the game folder, not written",
@@ -2285,7 +2365,10 @@ fn copy_file(c: &mut Cpu) -> u32 {
 
 /// MoveFileA(from, to): both inside the game folder.
 fn move_file(c: &mut Cpu) -> u32 {
-    let (from, to) = (host_path(&cstr(arg(c, 0))), host_path(&cstr(arg(c, 1))));
+    let Some((from, to)) = file_name(arg(c, 0)).zip(file_name(arg(c, 1))) else {
+        return 0;
+    };
+    let (from, to) = (host_path(&from), host_path(&to));
     if !inside_game(&from) || !inside_game(&to) {
         log!(
             "MoveFileA {} -> {}: outside the game folder, kept",
@@ -2311,24 +2394,44 @@ fn move_file(c: &mut Cpu) -> u32 {
 /// GetTempFileNameA(folder, prefix, unique, out): folder\<3 of prefix><hex>.TMP; with unique 0
 /// the first name not taken (the file is made, as Windows does).
 fn get_temp_file_name(c: &mut Cpu) -> u32 {
-    let (dir, prefix, unique, out) = (cstr(arg(c, 0)), cstr(arg(c, 1)), arg(c, 2), arg(c, 3));
+    let (dir, prefix, unique, out) = (arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3));
+    if out == 0 || (dir == 0 && unique == 0) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let dir = optional_name(dir);
+    let prefix = optional_name(prefix);
     let prefix: String = prefix.chars().take(3).collect();
     let dir = dir.trim_end_matches('\\');
     let name = |n: u32| format!("{dir}\\{prefix}{n:X}.TMP");
-    let n = if unique != 0 {
-        unique & 0xffff
-    } else {
-        let n = (1..0xffff)
-            .find(|&n| !host_path(&name(n)).exists())
-            .unwrap_or(1);
-        let path = host_path(&name(n));
-        if inside_game(&path) {
-            let _ = std::fs::File::create(&path);
+    if unique != 0 {
+        let n = unique & 0xffff;
+        put_cstr(out, &name(n), 260);
+        return n;
+    }
+    for n in 1..=0xffff {
+        let guest = name(n);
+        let path = host_path(&guest);
+        if !inside_game(&path) {
+            set_last_error(5); // ERROR_ACCESS_DENIED
+            return 0;
         }
-        n
-    };
-    put_cstr(out, &name(n), 260);
-    n
+        // Reserve atomically, even when two guest threads choose the same name.
+        match std::fs::File::create_new(&path) {
+            Ok(_) => {
+                put_cstr(out, &guest, 260);
+                return n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                log!("GetTempFileNameA {guest}: {e}");
+                set_last_error(if e.kind() == std::io::ErrorKind::NotFound { 3 } else { 5 });
+                return 0;
+            }
+        }
+    }
+    set_last_error(80); // ERROR_FILE_EXISTS
+    0
 }
 
 // ---- .ini files ----------------------------------------------------------------------------------
@@ -2397,6 +2500,9 @@ fn profile_value(file: &str, section: &str, key: &str) -> Option<String> {
 
 /// GetPrivateProfileIntA(section, key, default, file).
 fn get_private_profile_int(c: &mut Cpu) -> u32 {
+    if arg(c, 0) == 0 || arg(c, 1) == 0 || arg(c, 3) == 0 {
+        return arg(c, 2);
+    }
     let (section, key, default, file) =
         (cstr(arg(c, 0)), cstr(arg(c, 1)), arg(c, 2), cstr(arg(c, 3)));
     profile_value(&file, &section, &key)
@@ -2415,6 +2521,9 @@ fn get_private_profile_int(c: &mut Cpu) -> u32 {
 /// GetPrivateProfileStringA(section, key, default, buf, n, file). A null section lists the
 /// sections, a null key the section's keys (each NUL-terminated, a second NUL at the end).
 fn get_private_profile_string(c: &mut Cpu) -> u32 {
+    if arg(c, 5) == 0 {
+        return get_profile_string(c);
+    }
     let (section, key, default, buf, n, file) = (
         arg(c, 0),
         arg(c, 1),
@@ -2467,6 +2576,10 @@ fn get_private_profile_string(c: &mut Cpu) -> u32 {
 /// WritePrivateProfileStringA(section, key, value, file): a null key removes the section, a
 /// null value the key. Only inside the game folder.
 fn write_private_profile_string(c: &mut Cpu) -> u32 {
+    if arg(c, 0) == 0 || arg(c, 3) == 0 {
+        // No section requests a cache flush. We write through.
+        return 0;
+    }
     let (section, key, value, file) = (cstr(arg(c, 0)), arg(c, 1), arg(c, 2), cstr(arg(c, 3)));
     let path = profile_path(&file);
     if !inside_game(&path) {
@@ -2593,6 +2706,10 @@ fn search_path(c: &mut Cpu) -> u32 {
         arg(c, 4),
         arg(c, 5),
     );
+    if file == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let mut name = cstr(file);
     if ext != 0 && !name.rsplit(['\\', '/']).next().unwrap_or("").contains('.') {
         name += &cstr(ext);
@@ -2695,13 +2812,13 @@ fn unmap_view_of_file(c: &mut Cpu) -> u32 {
 
 /// WinExec(command, show): no other program is started; 2 is ERROR_FILE_NOT_FOUND.
 fn win_exec(c: &mut Cpu) -> u32 {
-    log!("WinExec {:?}: not started", cstr(arg(c, 0)));
+    log!("WinExec {:?}: not started", optional_name(arg(c, 0)));
     2
 }
 
 /// LoadModule(name, parameters): no other programs run (ERROR_FILE_NOT_FOUND, below 32).
 fn load_module(c: &mut Cpu) -> u32 {
-    log!("LoadModule {:?}: not started", cstr(arg(c, 0)));
+    log!("LoadModule {:?}: not started", optional_name(arg(c, 0)));
     2
 }
 
@@ -2709,8 +2826,8 @@ fn load_module(c: &mut Cpu) -> u32 {
 fn create_process(c: &mut Cpu) -> u32 {
     log!(
         "CreateProcessA {:?} {:?}: not started",
-        cstr(arg(c, 0)),
-        cstr(arg(c, 1))
+        optional_name(arg(c, 0)),
+        optional_name(arg(c, 1))
     );
     set_last_error(ERROR_FILE_NOT_FOUND);
     0
@@ -2899,6 +3016,10 @@ fn first_arg(c: &mut Cpu) -> u32 {
 }
 /// The DLLs the game loads itself: glide2x.dll is ours (`glide.rs`).
 fn load_library(c: &mut Cpu) -> u32 {
+    if arg(c, 0) == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let name = cstr(arg(c, 0));
     if name.eq_ignore_ascii_case("glide2x.dll") {
         return super::glide::MODULE;
@@ -3177,6 +3298,69 @@ fn exit_process_from_terminate(c: &mut Cpu) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{disk_space, inside};
+
+    #[test]
+    fn null_file_names_fail_before_path_resolution() {
+        use super::*;
+        use recomp::rt::ESP;
+        crate::platform::reserve_memory();
+        let mut c = Cpu::new(mem());
+        let stack = alloc(48);
+        c.r[ESP] = stack;
+        mem().slice(stack, 48).fill(0);
+        // CreateFileA(NULL, ...) on shutdown. A zero pointer must never reach cstr.
+        for (f, result, error) in [
+            (create_file as fn(&mut Cpu) -> u32, INVALID_HANDLE, 3),
+            (find_first_file, INVALID_HANDLE, 3),
+            (get_file_attributes, INVALID_HANDLE, 3),
+            (open_file, INVALID_HANDLE, 13),
+            (delete_file, 0, 3),
+            (create_directory, 0, 3),
+            (copy_file, 0, 3),
+            (move_file, 0, 3),
+            (set_current_directory, 0, 87),
+            (get_full_path_name, 0, 123),
+            (search_path, 0, 87),
+            (load_library, 0, 87),
+        ] {
+            set_last_error(0);
+            assert_eq!(f(&mut c), result);
+            assert_eq!(get_last_error(&mut c), error);
+        }
+        mem().wr32(stack + 4, stack + 40);
+        assert_eq!(create_file(&mut c), INVALID_HANDLE);
+        assert_eq!(get_last_error(&mut c), 3);
+        put_cstr(stack + 40, "a", 8);
+        assert_eq!(copy_file(&mut c), 0);
+        assert_eq!(move_file(&mut c), 0);
+        free(stack);
+    }
+
+    /// The first GetTempPathA of a run removes only the empty .TMP files of the folder.
+    #[test]
+    fn empty_temp_files_are_cleared_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("nolf_temp_clear_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub.TMP")).unwrap();
+        std::fs::write(dir.join("cre1.TMP"), b"").unwrap();
+        std::fs::write(dir.join("cre2.tmp"), b"").unwrap();
+        std::fs::write(dir.join("used.TMP"), b"data").unwrap();
+        std::fs::write(dir.join("empty.txt"), b"").unwrap();
+        std::fs::write(dir.join("notmp.TMPX"), b"").unwrap();
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        std::fs::write(dir.join("folder").join("inner.TMP"), b"").unwrap();
+
+        super::clear_empty_temp_files(&dir);
+
+        assert!(!dir.join("cre1.TMP").exists(), "empty .TMP removed");
+        assert!(!dir.join("cre2.tmp").exists(), "empty .tmp (any case) removed");
+        assert!(dir.join("used.TMP").is_file(), "a .TMP with content stays");
+        assert!(dir.join("empty.txt").is_file(), "an empty file with another ending stays");
+        assert!(dir.join("notmp.TMPX").is_file(), "an empty file not ending in .TMP stays");
+        assert!(dir.join("sub.TMP").is_dir(), "a folder named x.TMP stays");
+        assert!(dir.join("folder").join("inner.TMP").is_file(), "sub-folders are not touched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Granny (0x484093) takes itself for running already unless GetLastError is 0 after
     /// CreateMutexA("CRUX_MUTEX"); an earlier call's error was still there.

@@ -534,6 +534,10 @@ fn mixer() -> MutexGuard<'static, Mixer> {
     m
 }
 
+pub(super) fn output_rate() -> u32 {
+    mixer().out_rate
+}
+
 impl Mixer {
     fn mix(&mut self, out: &mut [[f32; 2]]) {
         out.fill([0.0; 2]);
@@ -553,6 +557,7 @@ impl Mixer {
         if let Some(c) = &mut self.cd {
             c.mix(out, rate, self.cd_gain);
         }
+        super::dmusic::mix(out);
         self.limiter.run(out, rate);
         if let Some(r) = &mut self.record {
             r.write(out);

@@ -80,9 +80,9 @@ const SNIPPETS: [(&str, Snippet); 5] = [
 fn handler(c: &mut Cpu, e: Event) {
     assert!(matches!(e, Event::Trap(_, 1)), "{e:?}");
     let frame = c.r[EBP];
-    c.catch_frame = frame - 12;
+    c.catch_frame = frame.wrapping_sub(12);
     c.catch_to = at(2) as u32;
-    c.catch_esp = frame - 16;
+    c.catch_esp = frame.wrapping_sub(16);
     c.catch_ebp = frame;
     c.r[recomp::rt::ECX] = 1000;
     c.stop = rt::STOP_CATCH;
