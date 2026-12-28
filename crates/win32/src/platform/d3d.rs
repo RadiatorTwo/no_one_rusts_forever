@@ -16,7 +16,8 @@
 //! Reading the picture back stalls until the GPU is done, so only a reader causes it: a fill of
 //! the whole target drops the picture (`discard`), and what DirectDraw writes into a target
 //! that is in step GL repeats (`repeat_fill`, `repeat_blit`) instead of loading all of it.
-//! `--readback-log` counts what still moves, with the game's calls behind it.
+//! `--readback-log` counts what still moves, with the game's calls behind it; `--mem-log` what
+//! takes memory.
 //!
 //! Widescreen (`WIDESCREEN`, the settings' row `options::widescreen`): while the game says it
 //! draws a 3D view (`wide_view`, from a hook in the port) the framebuffer is wider than the
@@ -359,6 +360,16 @@ pub fn surface_gone(surface: u32) {
             }
         })
     });
+}
+
+/// This thread draws no more (`window::close_here`): what its `Render` made goes, while its
+/// context is still there. The contexts share textures, buffers and programs, so these do not
+/// go with it: a game that draws its loading screen on a thread of its own left a framebuffer
+/// (with anti-aliasing 100 MB) behind at every level.
+pub fn thread_gone() {
+    if let Some(r) = RENDER.take() {
+        with_gl(|gl| r.delete(gl));
+    }
 }
 
 // ---- IDirect3DTexture2, IDirect3DMaterial3, IDirect3DLight ----------------------------------------
@@ -2571,6 +2582,75 @@ pub fn blit(dst: u32, src: u32, dr: [i32; 4], sr: [i32; 4], key: Option<(u32, u3
     .is_some()
 }
 
+// ---- --mem-log
+
+/// `--mem-log`, at a flip: every 10 s what takes memory. The guest's heap (used, its end, blocks;
+/// then blocks by size, the sizes that take most first), DirectDraw's surfaces (their pixels are
+/// in the heap), the textures of all GL contexts (their first level as RGBA).
+pub fn log_memory() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| recomp::config::env_on("MEM_LOG")) {
+        return;
+    }
+    let mut last = lock(&LAST);
+    if last.is_some_and(|t| t.elapsed().as_secs() < 10) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let blocks = super::heap_blocks();
+    let used = blocks.iter().map(|b| b.1 as u64).sum();
+    let (lo, top) = super::heap_range();
+    let mut sizes: HashMap<u32, u32> = HashMap::new();
+    for (_, size) in &blocks {
+        *sizes.entry(*size).or_default() += 1;
+    }
+    let mut sizes: Vec<_> = sizes.into_iter().collect();
+    sizes.sort_by_key(|&(s, n)| std::cmp::Reverse(s as u64 * n as u64));
+    let sizes: Vec<_> = sizes.iter().take(24).map(|(s, n)| format!("{s}x{n}")).collect();
+    let (surfaces, pixels) = ddraw::memory();
+    let (textures, texels) = with_gl(textures_of_all).unwrap_or_default();
+    let at = super::kernel32::start_time().elapsed().as_secs();
+    log!(
+        "memory: at {at} s: heap {:.1} MB of {:.1} in {} blocks; {surfaces} surfaces {:.1} MB; \
+         {textures} GL textures {:.1} MB",
+        mb(used),
+        mb((top - lo) as u64),
+        blocks.len(),
+        mb(pixels),
+        mb(texels * 4),
+    );
+    log!("memory:   sizes {}", sizes.join(" "));
+}
+
+/// How many textures there are, and the pixels of their first levels.
+fn textures_of_all(gl: &glow::Context) -> (u32, u64) {
+    let (mut n, mut pixels, mut missed) = (0, 0, 0);
+    // SAFETY: plain GL queries; the binding is put back
+    unsafe {
+        let bound = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
+        // (names are given out in order; those of deleted textures come again)
+        for name in (1..).map_while(std::num::NonZeroU32::new) {
+            let t = glow::NativeTexture(name);
+            if !gl.is_texture(t) {
+                missed += 1;
+                if missed > 4096 {
+                    break;
+                }
+                continue;
+            }
+            missed = 0;
+            gl.bind_texture(glow::TEXTURE_2D, Some(t));
+            let size = |p| gl.get_tex_level_parameter_i32(glow::TEXTURE_2D, 0, p) as u64;
+            n += 1;
+            pixels += size(glow::TEXTURE_WIDTH) * size(glow::TEXTURE_HEIGHT);
+        }
+        gl.bind_texture(glow::TEXTURE_2D, bound);
+    }
+    (n, pixels)
+}
+
 // ---- --readback-log
 
 /// `--readback-log`: every 2 s how often and how much of the picture was read back from GL and
@@ -2895,6 +2975,33 @@ fn argb(v: u32) -> [f32; 4] {
 }
 
 impl Render {
+    /// Delete the objects made here.
+    fn delete(self, gl: &glow::Context) {
+        let textures = self.textures.into_values().flatten().map(|(_, t)| t.tex);
+        let blits = self.blits.into_values().map(|t| t.tex);
+        // SAFETY: plain GL calls on objects made with this thread's context
+        unsafe {
+            for t in textures.chain(blits).chain([self.low, self.color]) {
+                gl.delete_texture(t);
+            }
+            for b in self.ms_color.into_iter().chain([self.depth]) {
+                gl.delete_renderbuffer(b);
+            }
+            gl.delete_buffer(self.vbo);
+            for f in [self.fbo, self.low_fbo, self.resolve_fbo] {
+                gl.delete_framebuffer(f);
+            }
+            let copier = self.copier.as_ref().map(|c| c.vao);
+            for v in copier.into_iter().chain([self.vao]) {
+                gl.delete_vertex_array(v);
+            }
+        }
+        super::gl::delete_program(gl, self.prog);
+        if let Some(c) = self.copier {
+            super::gl::delete_program(gl, c.prog);
+        }
+    }
+
     fn new(gl: &glow::Context) -> Render {
         let prog = super::gl::compile(gl, &format!("{PLACE}{VS}"), FS);
         let loc = UNIFORMS
@@ -4259,6 +4366,53 @@ mod tests {
     fn rgb565(c: u32) -> u16 {
         let ch = |v: u32, max: u32| ((v & 255) * max + 127) / 255;
         (ch(c >> 16, 31) << 11 | ch(c >> 8, 63) << 5 | ch(c, 31)) as u16
+    }
+
+    /// A thread that ends leaves no GL objects behind: the contexts share them.
+    #[cfg(windows)]
+    #[test]
+    fn a_thread_that_ends_deletes_what_it_drew_with() {
+        let _guard = lock(&DEVICE_TEST);
+        let mut call = caller();
+        if !gl::make() {
+            return;
+        }
+        let p = alloc(0x400);
+        gl::MSAA.set(4);
+        let target = surface(&mut call, p, (W, H), ddraw::RGB565);
+        let art = surface(&mut call, p, (40, 30), ddraw::RGB565);
+        let mut s = Scene::new(&mut call, target, p);
+        s.draw([0, 0, W, H], 0xff12_3456);
+        s.fill(target, None, 0x2a5a);
+        s.blt(target, None, art, None, false);
+        let gl = gl::current().unwrap();
+        let (textures, buffers, programs) = RENDER.with_borrow(|r| {
+            let r = r.as_ref().unwrap();
+            let blits = r.blits.values().map(|t| t.tex);
+            (
+                blits.chain([r.low, r.color]).collect::<Vec<_>>(),
+                [r.depth, r.ms_color.unwrap()],
+                [r.prog, r.copier.as_ref().unwrap().prog],
+            )
+        });
+        assert_eq!(textures.len(), 3);
+        let left = || unsafe {
+            // (a program in use stays until another is)
+            gl.use_program(None);
+            textures.iter().filter(|&&t| gl.is_texture(t)).count()
+                + buffers.iter().filter(|&&b| gl.is_renderbuffer(b)).count()
+                + programs.iter().filter(|&&p| gl.is_program(p)).count()
+        };
+        assert_eq!(left(), 7);
+        thread_gone();
+        assert_eq!(left(), 0);
+        assert!(RENDER.with_borrow(|r| r.is_none()));
+        // one that never drew
+        thread_gone();
+        gl::MSAA.set(0);
+        for s in [target, art] {
+            call(ddraw::SURFACE[2].2, &[s]);
+        }
     }
 
     /// What DirectDraw does to a render target gives the pixels it gives on a surface Direct3D

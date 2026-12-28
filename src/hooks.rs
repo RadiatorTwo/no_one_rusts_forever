@@ -20,6 +20,7 @@ pub fn all() -> Vec<(u32, Hook)> {
         (UPDATE_SERVER_SOUNDS, update_server_sounds),
         (UPDATE_CLIENT_WORLD, update_client_world),
         (UPDATE_MODEL, update_model),
+        (OPEN_FILM, open_film),
     ];
     table.iter().map(|&(a, h)| (a.at(), h)).collect()
 }
@@ -57,6 +58,28 @@ fn update_muzzle_flash(c: &mut Cpu) {
     let particles = mem().rd32(flash + FLASH_PARTICLES);
     if particles != 0 && mem().rd32(flash + FLASH_HIDDEN) == 0 {
         guest_call(c, PARTICLE_CULL_SPHERE.at(), &[particles]);
+    }
+}
+
+/// lithtech.exe: opens a film with BinkOpen. thiscall, the film in ecx, three arguments (file,
+/// flags, sound). Answers 0 when it is open.
+const OPEN_FILM: Us = Us(0x40_1d30);
+/// In the film: Bink's own (0: none). In that: the flags it was opened with
+const FILM_BINK: u32 = 0x18;
+const BINK_FLAGS: u32 = 0x20;
+/// Bink's flag for showing every picture it decodes
+const BINK_NO_SKIP: u32 = 0x8_0000;
+
+/// The logo films do not freeze on a busy computer. Bink leaves out every picture as soon as
+/// the film is more than two late, and stays late until a break in the sound sets its clock
+/// anew: one picture stood for up to 23 s. With the flag the film runs on, a little late.
+fn open_film(c: &mut Cpu) {
+    let film = c.r[ECX];
+    call_original(c, OPEN_FILM.at());
+    let bink = mem().rd32(film + FILM_BINK);
+    if c.r[EAX] == 0 && bink != 0 {
+        let flags = mem().rd32(bink + BINK_FLAGS);
+        mem().wr32(bink + BINK_FLAGS, flags | BINK_NO_SKIP);
     }
 }
 

@@ -756,6 +756,7 @@ pub struct Shared {
     pub copy_fbo: [glow::Framebuffer; 2],
     /// after the context: counted until that is deleted
     counted: Counted,
+    display: glutin::display::Display,
 }
 
 /// EGL and GLX let a window's surface be current in one thread at a time (EGL_BAD_ACCESS: the
@@ -831,11 +832,56 @@ impl SharedParts {
             swapped: None,
             copy_fbo,
             counted: self.counted,
+            display,
         }
     }
 }
 
 impl Shared {
+    /// The thread is over: its context for the next one that draws (None: it could not be given
+    /// up). With a new one for each of NOLF's loading screens the process grew by some 20 MB
+    /// a level on NVIDIA's driver, although each was deleted; with this it does not. The
+    /// thread has deleted its own objects.
+    pub fn give_back(self) -> Option<SharedParts> {
+        use glutin::context::PossiblyCurrentGlContext;
+        let gl = &self.gl;
+        // SAFETY: plain GL calls on this thread's context
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.use_program(None);
+            gl.delete_vertex_array(self.vao);
+            for f in self.copy_fbo {
+                gl.delete_framebuffer(f);
+            }
+            // as a new context has them
+            for cap in [
+                glow::BLEND,
+                glow::CULL_FACE,
+                glow::DEPTH_TEST,
+                glow::SCISSOR_TEST,
+                glow::STENCIL_TEST,
+            ] {
+                gl.disable(cap);
+            }
+            gl.color_mask(true, true, true, true);
+            gl.depth_mask(true);
+            gl.active_texture(glow::TEXTURE0);
+            gl.finish();
+        }
+        match self.context.make_not_current() {
+            Ok(context) => Some(SharedParts {
+                context,
+                surface: self.surface,
+                display: self.display,
+                counted: self.counted,
+            }),
+            Err(e) => {
+                super::log!("warn: cannot give up a GL context: {e}");
+                None
+            }
+        }
+    }
+
     /// The program ends (`window::close_gl`): the GPU done with this context, then the context
     /// deleted. On its thread.
     pub fn close(self) {

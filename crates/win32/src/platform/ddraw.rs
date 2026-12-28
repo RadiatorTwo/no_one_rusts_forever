@@ -491,6 +491,13 @@ fn note_call(c: &Cpu, what: &'static str, r: Option<[i32; 4]>) {
     }
 }
 
+/// For `--mem-log`: how many surfaces there are, and the bytes of their pixels.
+pub fn memory() -> (usize, u64) {
+    let d = dd();
+    let bytes = d.surfaces.values().map(|s| super::block_size(s.pixels) as u64);
+    (d.surfaces.len(), bytes.sum())
+}
+
 /// A new value for `Surface::stamp`, unique among all surfaces (a surface made where a freed
 /// one was is not taken for it).
 fn next_stamp() -> u32 {
@@ -1451,6 +1458,7 @@ fn s_flip(c: &mut Cpu) -> u32 {
     super::d3d::finish();
     let drawn = super::d3d::ahead(back);
     super::d3d::log_flip(drawn);
+    super::d3d::log_memory();
     if !drawn {
         sync(this);
         sync(back);

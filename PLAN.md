@@ -24,7 +24,8 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
   level was not played through, and nobody has tried a real keyboard and mouse.
 - [ ] sound, music, videos: speech and effects play (2026-12-26); DirectMusic plays in
   the menu and the first mission (2026-12-27), not yet judged by ear; the three
-  Bink logo films play in full and can be skipped (2026-12-27), not judged by ear either.
+  Bink logo films play in full and can be skipped (2026-12-27), also on a busy computer
+  (2026-12-28); not judged by ear either.
 - [ ] saving and loading: works for the autosave, F6/F9, slots, after a restart, Continue,
   after death and with a save of an older build (2026-12-27). Overwriting an occupied slot and
   F9 without a quick save were tried by QA on 2026-12-27 and are right. Still untried: equipment
@@ -155,7 +156,7 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
   keeps the user data (0x21113980). Now so in `miles.rs`. Checked with `--audio-out` (levels of
   menu, briefing, cutscene), not by ear.
 
-Go on here: "### State at the stop (2026-12-28)" below. Start there.
+Go on here: "### What is next (2026-12-28)" below. Start there.
 
 - [x] The keyboard does nothing in the mission: fixed. Cause: the engine applies each
   `rangebind` of autoexec.cfg by IDirectInputDevice::EnumObjects (from 0x4386ba), and we
@@ -169,47 +170,29 @@ Go on here: "### State at the stop (2026-12-28)" below. Start there.
 - [x] Shared Direct3D device state fixes the intermittent loss of fog. See item 1 below.
 - [ ] AIL_open_stream (0: not opened), 3D samples' resume and offset: made, not seen used.
 
-### State at the stop (2026-12-28)
+### What is next (2026-12-28)
 
-Stopped by the user in the middle of the work. Checked by QA: fog, ammunition counter, direct
-DXT textures and smoothing (commit dc52333), the first shot's flash, local time, saving. Not
-finished, in this order:
+Done on 2026-12-28: DirectMusic's memory and two more leaks ("Memory over several missions"),
+the films under CPU load ("The logo films"), QA of the game's speed ("Game speed at every frame
+rate"). Checked by QA before: fog, ammunition counter, direct DXT textures and smoothing (commit
+bd3c339), the first shot's flash, local time, saving, the pictures without read-backs. Open, in
+this order:
 
-1. **DirectMusic's memory.** QA measured about 370 MB more with every entry into the mission
-   (private MB with music 842 menu, 1440, 1915; with `DisableMusic` 470, 714, 815), freed only at
-   the exit. `platform/dmusic.rs` now shares parsed banks, styles and files by a hash of their
-   contents (`CACHE`). **Not measured yet**, the developer was interrupted. To do: menu and at
-   least 4 entries in one process, with and without music (QA's scripts: `target/dmusic_play/qa`,
-   memon, memoff, again_input.txt); order of the pieces; the note comparison
-   (`target/dmusic_ref/run_new.sh`), not repeated since the changes to Stop and Queue; the
-   playlist table in `docs/DIRECTMUSIC.md`, which is from before the pan correction. Then QA.
-2. **Game speed and animations** (`src/hooks.rs`): done and measured by the developer
-   (`target/pace/final.exe`), QA was interrupted. The right length of the second shot is
-   probably 9.6 s, not 10.1: the old value was taken with animations that ran too slowly.
-3. **Reading the picture back**: pictures checked by QA, all alike. It made the wrong game speed
-   show, so it depends on item 2. The final frame rate on a quiet computer is not measured.
-4. **The logo films freeze under CPU load** (QA: 5 of 20 starts, 6 to 23 s, always with a busy
-   CPU). Cause proven (`target/re_bink`): Bink's clock is timeGetTime; BinkCopyToBuffer
-   (0x10008e19) leaves out every picture once the film is more than two late, and only a
-   reported gap in the sound (0x1000897c) sets the clock anew; our AIL_sample_buffer_info always
-   answers 0. Fix, tried in a probe, not built in: (a) `miles.rs`/`dsound.rs`: answer 1 while the
-   stream is dry and the gaps since the last report add up to 100 ms or more, never after a load
-   of 0 bytes; (b) a hook on lithtech.exe 0x401d30 that sets Bink's no-skip flag 0x80000 in
-   [[this+18h]+20h]. Probe: no freeze, one pause of 0.6 s, before 11 to 14 s.
-5. **VSync and Max FPS** in the F10 menu do nothing: implement `Game::before_flip` in
+1. The final frame rate on a quiet computer is not measured.
+2. **VSync and Max FPS** in the F10 menu do nothing: implement `Game::before_flip` in
    `src/lib.rs` with `frame_limit::pace`. Only the thread that shows the game's pictures may
    wait, loading and films must not get slower, and measurements need a way to run unlimited.
-6. **Widescreen and high resolution**, not begun; the way is tried in a probe
+3. **Widescreen and high resolution**, not begun; the way is tried in a probe
    (`target/re_resolution`): the game at height 480 and a width by the window (854 for 16:9, 1138
    for 21:9; `+screenwidth`/`+screenheight`), drawn by the kit at the window's size, and a hook on
    the field of view (lithtech.exe 0x411510: 90x78 becomes 106.30x78). The game's own 1920x1080
    and more run, but stretched and with tiny 2D. To do: black sides beside the scope mask, mouse
    in the menus, a setting. The dark wedge at the left edge of the hall is the turning UNITY
    emblem, no fault. The probe's "freezes" were its own time limit (45 runs, none froze).
-7. **The bullet tracer's hard edge** is the original's: cshell.dll 0x100b9313 sets a flag that
+4. **The bullet tracer's hard edge** is the original's: cshell.dll 0x100b9313 sets a flag that
    aligns the ribbon to the camera's up axis. Clearing it and fading the start colour removes
    the edge (`target/re_resolution/tracer_before_after.png`). Not built in.
-8. Smoother cutscene cameras ("Open" under "Game speed at every frame rate"); then section 4.
+5. Smoother cutscene cameras ("Open" under "Game speed at every frame rate"); then section 4.
 
 For the user to judge: the music (`target/dmusic_play/menu.wav`, `mission.wav`) and the films by
 ear, the mouse cursor in the menu (not visible in screenshots), a real keyboard and mouse.
@@ -217,13 +200,49 @@ ear, the mouse cursor in the menu (not visible in screenshots), a real keyboard 
 Learned about working with agents: a task ends with its turn, so runs left in the background are
 lost; a new EXE compiles 15 to 30 s first, which a time limit must allow for.
 
+### Memory over several missions (2026-12-28)
+
+- Measured (`target/mem/`: run.py, sheet.py, a folder a run; never commit): menu, New Game, the
+  cutscenes, the hall, back to the menu, again and again in one process. Private MB in the menu
+  after each time; before = QA's build of 2026-12-27, music on 842 -> 1440 -> 1915:
+
+  | | start | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+  |---|---|---|---|---|---|---|---|---|---|
+  | shared banks (`CACHE`), music on | 492 | 731 | 841 | 950 | 1053 | | | | |
+  | the same, `DisableMusic` | 479 | 713 | 819 | 935 | 1034 | | | | |
+  | + `Render` deleted, music on | 490 | 655 | 684 | 712 | 722 | 765 | 786 | 816 | 820 |
+  | + contexts kept, music on | 491 | 637 | 647 | 651 | 645 | | | | |
+  | + contexts kept, `DisableMusic` | 476 | 609 | 614 | 624 | 614 | | | | |
+  | + stacks freed (as committed), music on | 492 | 615 | 636 | 642 | 634 | | | | |
+
+- Four causes, each fixed:
+  - DirectMusic: every segment brought its own parsed banks (some 370 MB a mission with what
+    follows). `CACHE` in `platform/dmusic.rs` works: music now takes 10 to 35 MB in all.
+  - The loading screen is drawn by a thread of its own, new for each level. At its end the
+    framebuffers, textures and programs of its `Render` stayed, because GL contexts share them:
+    100 MB each time with anti-aliasing. `d3d::thread_gone` deletes them (test in `d3d.rs`), and
+    `window::close_here` is now also called when a guest thread ends by itself.
+  - The rest, some 20 MB a level, was in neither the guest's heap nor GL's textures. It is gone
+    since a thread's GL context goes to the next one that draws (`Shared::give_back`) instead of
+    being deleted. That the driver keeps it is concluded from that, not proven.
+  - The 1 MB stacks of ended guest threads were never given back (two a level). Now
+    `reap_threads` in `kernel32.rs`, at the next CreateThread.
+- Left: the game's own heap grows by some 0.2 MB a level (28 surfaces and 2300 small blocks stay).
+  Not looked into.
+- New: `--mem-log`, every 10 s what takes memory.
+- The order of the pieces was the same in the runs before and after. The note comparison was run
+  again on the state with changed Stop and Queue: all 46,544 notes without random ranges match,
+  all 3,347 with them lie within. The playlist table in `docs/DIRECTMUSIC.md` is up to date.
+- Open: "1 GL contexts still in use at the end" in the log at some exits (exit code 0). Seen
+  before these changes too.
+
 ### Worked through (items of 2026-12-26)
 
 1. **Snow scene fog (2026-12-27).** Originally missing in 4 of 12 runs. cshell.dll takes
    FogEnable from the world at load (0x1007a180 -> 0x1007a5d0). Its loading screen draws on
    another thread (0x10041351). `d3d.ren` remembers changes globally (0x100316f1-0x1003174a,
    0x1008CA8C), but our Direct3D state was thread-local.
-   Measured with a temporary trace on 431d89f in `target/fogfix/t5.log`. Thread 10 last set
+   Measured with a temporary trace on cb2764c in `target/fogfix/t5.log`. Thread 10 last set
    state 28 (FOGENABLE) to 1 at 40364 ms on device 0x12a8fb0. Thread 2 drew at 41657 ms
    with 0 and never set 1 during the capture (`t5-046194.png`, clear sky). In `t4.log`
    thread 2 set 1 at 39359 ms and drew with 1 at 39365 ms (`t4-044665.png`, blue fog).
@@ -437,6 +456,13 @@ Also learned:
   every 75 ms). Restaurant, speech recorded: the subtitles stand for the same time to 60 ms at
   both rates (the first line, over the fading place name, to 330 ms), start 0.2 to 0.3 s later at
   40 fps, the voices 0.15 s later. Before, that dialogue came about 35 s too early.
+- QA (2026-12-28, `target/pace/qa/`), 3 runs each at 60 pictures a second and unlimited (218 to
+  277): server, client and animations 1.000 of real time in all six; walking 290-293 and 281-282
+  units/s; jump 78.0 and 76.1; 302-315 and 302 ms a shot (weapon 4), 205-214 and 201-202 (weapon
+  2); characters 59.8-60.0 units/s. Shots of the second cutscene, 3 runs each at 1280x960 and
+  640x480: 9588-9642 / 2990-3023 ms, so 9.6 s is the second one's right length. Quick save, quick
+  load, pause and the Escape menu with the build of 2026-12-28, one run each: the clock stands in
+  the pause and runs on at 1.00.
 - Frame rate at 1280x960, old and new side by side while other agents ran games (compare only
   with each other): menu 106 -> 104, snow scene 139 -> 155, hall 185 -> 205 fps; longest frame in
   the hall 27.5 -> 23.3 ms. On a quiet computer: not measured.
@@ -524,6 +550,21 @@ Also learned:
 - AIL_sample_buffer_info answers 1 in the original when the sample has run dry. Tried and taken
   back: Bink then adds silence and holds the film. With four games at once that made up to
   7 breaks of 0.6 s in a run; the probe build, which answers 0, had none at the same load.
+- **Films froze on a busy computer (2026-12-28, fixed).** Bink's clock is timeGetTime;
+  BinkCopyToBuffer (0x10008e19) leaves out every picture once the film is more than two late, and
+  only a reported gap in the sound (0x1000897c) sets the clock anew. We never reported one. Now
+  `sample_buffer_info` answers 1 once the gaps add up to 100 ms (`BEHIND_LIMIT`, not while
+  stopped nor at the end; test in `miles.rs`), and the hook `open_film` sets Bink's no-skip flag.
+  Measured (`target/re_bink/`: lrun.py, ana.py, runs Zo*, Zn*), 8 threads of load on the game's
+  two processors:
+
+  | first film | before, 3 runs | now, 5 runs |
+  |---|---|---|
+  | one picture stands for | 12.0 / 13.1 / 14.6 s | 1.0 s at most, 0 to 4 pauses over 0.5 s |
+  | pictures left out of 139 | 107-109 | 0 |
+
+  Without load (one run, all three films): no picture left out, no pause over 0.5 s, no gap in
+  the sound within a film.
 - Checked (`target/bink/`: runs.txt, go.py, pictures; never commit): three runs with all films,
   in windows of 1280x960 and 1600x1200, sound recorded: no gap of 20 ms or more within a film.
   Escape, Space and click each skip a film. A new installation, an older one without the DLL, CD 1
@@ -563,5 +604,9 @@ Also learned:
   ("Reading the picture back").
 - Local time and the time zone (`TimeZone` in `kernel32.rs`, windows-sys feature
   Win32_System_Time).
+- GL: a guest thread that ends deletes what it drew with and hands its context on; its stack goes
+  back to the heap. `--mem-log`. (Glide's and the other renderers' objects of such threads are
+  not deleted yet.) Freed stacks change where later blocks lie: try Future Cop's savestate check.
+- Miles: AIL_sample_buffer_info reports long breaks. Other games with Bink were not run with it.
 - When done, DirectMusic.
 - Copying these to recomp_kit needs the user's word.

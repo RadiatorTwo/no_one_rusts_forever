@@ -47,6 +47,11 @@ pub enum Obj {
         id: u32,
         done: bool,
         code: u32,
+        /// its handle was closed while it ran
+        closed: bool,
+        /// its TIB and stack (`thread_stack`), given back once it is done (`reap_threads`).
+        /// None: they stay (TerminateThread: it may still be running to its next loop head)
+        stack: Option<(u32, u32)>,
     },
     Heap,
     /// FindFirstFileA's results and the next one
@@ -1858,10 +1863,15 @@ fn close_handle(c: &mut Cpu) -> u32 {
     let h = arg(c, 0);
     let mut g = objects();
     // a thread handle stays until the thread ends (it only marks itself done)
-    if matches!(g.map.get(&h), Some(Obj::Thread { done: false, .. })) {
+    if let Some(Obj::Thread { done: false, closed, .. }) = g.map.get_mut(&h) {
+        *closed = true;
         return 1;
     }
-    if g.map.remove(&h).is_some() {
+    if let Some(o) = g.map.remove(&h) {
+        drop(g);
+        if let Obj::Thread { stack: Some(stack), .. } = o {
+            super::free_thread_stack(stack);
+        }
         1
     } else {
         set_last_error(ERROR_INVALID_HANDLE);
@@ -1893,7 +1903,36 @@ fn thread_handle_of(id: u32) -> u32 {
         .unwrap_or(0xffff_fffe)
 }
 
+/// The stacks of threads that are over go, as Windows frees them (NOLF never closes its threads'
+/// handles), and the objects of those whose handle was closed while they ran. Done when the next
+/// thread is made, not by the thread at its end: the heap's blocks would lie differently from
+/// run to run (see `thread_stack`).
+fn reap_threads() {
+    let mut stacks = Vec::new();
+    objects().map.retain(|_, o| match o {
+        Obj::Thread { done: true, closed, stack, .. } => {
+            stacks.extend(stack.take());
+            !*closed
+        }
+        _ => true,
+    });
+    for s in stacks {
+        super::free_thread_stack(s);
+    }
+}
+
+/// The heap was put back to another time (a savestate): the threads' stacks may not be blocks of
+/// it any more, so they are not given back.
+pub fn forget_stacks() {
+    for o in objects().map.values_mut() {
+        if let Obj::Thread { stack, .. } = o {
+            *stack = None;
+        }
+    }
+}
+
 fn create_thread(c: &mut Cpu) -> u32 {
+    reap_threads();
     let (start, param, flags, id_out) = (arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5));
     let (tx, rx) = std::sync::mpsc::channel();
     let stack = super::thread_stack();
@@ -1909,6 +1948,7 @@ fn create_thread(c: &mut Cpu) -> u32 {
             let mut tc = super::thread_cpu(stack);
             let r = guest_call(&mut tc, start, &[param]);
             let code = if tc.stop != 0 { EXIT_CODE.get() } else { r };
+            super::window::close_here();
             let mut g = objects();
             for o in g.map.values_mut() {
                 if let Obj::Thread {
@@ -1935,6 +1975,8 @@ fn create_thread(c: &mut Cpu) -> u32 {
         id,
         done: false,
         code: 0,
+        closed: false,
+        stack: Some(stack),
     })
 }
 
@@ -2006,10 +2048,12 @@ fn terminate_thread(c: &mut Cpu) -> u32 {
                     id: i,
                     done,
                     code: c,
+                    stack,
                     ..
                 } if *i == id && !*done => {
                     *done = true;
                     *c = code;
+                    *stack = None;
                 }
                 Obj::Mutex {
                     owner,
@@ -3922,5 +3966,53 @@ mod tests {
             &game.join("Missing").join("..").join("..").join("x.txt")
         ));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A thread's stack goes when it is over, its handle closed or not; not while it runs, and
+    /// not after TerminateThread.
+    #[test]
+    fn a_thread_gives_its_stack_back() {
+        use super::*;
+        use recomp::rt::ESP;
+        super::super::reserve_memory();
+        let mut c = Cpu::new(mem());
+        c.r[ESP] = super::super::alloc(0x40);
+        let mut close = |h: u32| {
+            mem().wr32(c.r[ESP] + 4, h);
+            close_handle(&mut c)
+        };
+        let thread = |done, stack| {
+            objects().add(Obj::Thread { id: 0x7fff_0001, done, code: 0, closed: false, stack })
+        };
+        let there = |s: (u32, u32)| {
+            [s.0, s.1 - (1 << 20)].map(|p| super::super::block_size(p) != 0)
+        };
+        // over, then closed
+        let s = super::super::thread_stack();
+        assert_eq!(there(s), [true; 2]);
+        let h = thread(true, Some(s));
+        assert_eq!(close(h), 1);
+        assert_eq!(there(s), [false; 2]);
+        assert_eq!(close(h), 0, "closed already");
+        // closed while it runs
+        let s = super::super::thread_stack();
+        let h = thread(false, Some(s));
+        assert_eq!(close(h), 1);
+        reap_threads();
+        assert_eq!(there(s), [true; 2], "it still runs");
+        if let Some(Obj::Thread { done, .. }) = objects().map.get_mut(&h) {
+            *done = true;
+        }
+        reap_threads();
+        assert_eq!(there(s), [false; 2]);
+        assert_eq!(close(h), 0, "gone");
+        // over, its handle never closed: the handle stays
+        let s = super::super::thread_stack();
+        let h = thread(true, Some(s));
+        reap_threads();
+        assert_eq!(there(s), [false; 2]);
+        assert_eq!(close(h), 1);
+        // terminated: nothing to give back
+        assert_eq!(close(thread(true, None)), 1);
     }
 }

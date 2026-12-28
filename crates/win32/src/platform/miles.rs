@@ -84,7 +84,14 @@ struct Stream {
     end: [bool; 2],
     /// the current buffer is over and the other holds nothing new (+40h)
     starved: bool,
+    /// since when it is starved, as far as not counted in `behind` (`kernel32::guest_us`)
+    dry_from: Option<u64>,
+    /// how long it was starved since that was last reported, in µs
+    behind: u64,
 }
+
+/// Breaks in a stream are reported (AIL_sample_buffer_info) once they add up to this (µs).
+const BEHIND_LIMIT: u64 = 100_000;
 
 /// How far AIL_sample_buffer_ready has given out buffers.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -922,6 +929,9 @@ fn stop_sample(c: &mut Cpu) -> u32 {
         if s.status == SMP_PLAYING {
             s.status = SMP_STOPPED;
         }
+        // (while it is stopped it is not behind)
+        s.stream.count_break();
+        s.stream.dry_from = None;
     });
     super::dsound::sample_pause(h, true);
     0
@@ -1045,6 +1055,28 @@ fn minimum_sample_buffer_size(c: &mut Cpu) -> u32 {
     ((rate * block / 20).div_ceil(2048) * 2048).max(2048)
 }
 
+impl Stream {
+    /// Add the break that lasts to `behind`, up to now.
+    fn count_break(&mut self) {
+        if let Some(from) = &mut self.dry_from {
+            let now = super::kernel32::guest_us();
+            self.behind += now.saturating_sub(*from);
+            *from = now;
+        }
+    }
+
+    /// Whether the player is to be told that the stream ran dry; what was told starts anew.
+    /// Not at the stream's end, where nothing more is to come.
+    fn report_break(&mut self) -> bool {
+        self.count_break();
+        let report = self.starved && self.end == [false; 2] && self.behind >= BEHIND_LIMIT;
+        if report {
+            self.behind = 0;
+        }
+        report
+    }
+}
+
 impl Sample {
     /// Bring the stream up to what the voice has played. A buffer that is over gives way to the
     /// other if that was loaded; if not, the sample is done when the other was loaded with 0
@@ -1065,7 +1097,10 @@ impl Sample {
         s.current = s.queued.back().copied().unwrap_or(s.current);
         s.queued.clear();
         if self.status == SMP_PLAYING {
-            s.starved = true;
+            if !s.starved {
+                s.starved = true;
+                s.dry_from = super::dsound::sample_over_at(h);
+            }
             if s.end[(s.current ^ 1) as usize] {
                 self.status = SMP_DONE;
             }
@@ -1122,6 +1157,8 @@ fn load_sample_buffer(c: &mut Cpu) -> u32 {
         }
         st.end[n as usize] = bytes == 0;
         let dry = std::mem::take(&mut st.starved);
+        st.count_break();
+        st.dry_from = None;
         if bytes == 0 {
             return None;
         }
@@ -1153,15 +1190,17 @@ fn load_sample_buffer(c: &mut Cpu) -> u32 {
 
 /// AIL_sample_buffer_info(S, &pos0, &len0, &pos1, &len1): how far each buffer has played
 /// (not tracked: a queued buffer counts as not started, the others as empty). The original
-/// answers 1 while the sample has run dry (mss32.dll 0x21114250, +40h). Not so here: Bink then
-/// puts up to 750 ms of silence in and holds the film, and we run dry sooner than the original,
-/// which mixes some 60 ms ahead. On a busy machine a short break became 0.6 s, several times
-/// in a film.
+/// answers 1 while the sample has run dry (mss32.dll 0x21114250, +40h). Bink then puts up to
+/// 750 ms of silence in and sets the film's clock anew. Here only once the breaks add up to
+/// `BEHIND_LIMIT`: we run dry sooner than the original, which mixes some 60 ms ahead, and each
+/// short break on a busy machine became one of 0.6 s. Never answering 1 is no way out: the
+/// film's clock then runs away from the sound, and Bink shows no picture until the film's end.
 fn sample_buffer_info(c: &mut Cpu) -> u32 {
     let h = arg(c, 0);
-    let queued = with_sample(h, |s| {
+    let (queued, dry) = with_sample(h, |s| {
         s.played(h);
-        s.stream.queued.clone()
+        let dry = s.status == SMP_PLAYING && s.stream.report_break();
+        (s.stream.queued.clone(), dry)
     })
     .unwrap_or_default();
     let m = mem();
@@ -1174,7 +1213,7 @@ fn sample_buffer_info(c: &mut Cpu) -> u32 {
             m.wr32(len, if queued.contains(&b) { 1 } else { 0 });
         }
     }
-    0
+    dry as u32
 }
 
 /// AIL_set_sample_user_data(S, index, value)
@@ -1695,6 +1734,60 @@ mod tests {
         call(load_sample_buffer, &[s, 0, 0, 0]);
         assert_eq!(call(sample_status, &[s]), SMP_DONE);
         assert_eq!(call(sample_buffer_ready, &[s]), NONE);
+        call(release_sample_handle, &[s]);
+    }
+
+    /// AIL_sample_buffer_info reports that a stream ran dry once its breaks add up, and then
+    /// counts anew; not while it plays or is stopped, nor at its end.
+    #[test]
+    fn a_stream_reports_long_breaks() {
+        let _one = MIXER.lock().unwrap_or_else(|e| e.into_inner());
+        super::super::reserve_memory();
+        let m = mem();
+        let mut c = Cpu::new(m);
+        c.r[recomp::rt::ESP] = alloc(0x40);
+        let mut call = |f: fn(&mut Cpu) -> u32, args: &[u32]| {
+            for (k, &a) in args.iter().enumerate() {
+                m.wr32(c.r[recomp::rt::ESP] + 4 + 4 * k as u32, a);
+            }
+            f(&mut c)
+        };
+        let play_out = || {
+            super::super::dsound::mix_now(LATE + 300, RATE);
+        };
+        let wait = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        let data = alloc(100);
+        m.slice(data, 100).fill(0x40);
+        let s = call(allocate_sample_handle, &[0]);
+        let info = [s, 0, 0, 0, 0];
+        call(set_sample_type, &[s, 0, DIG_PCM_SIGN]);
+        assert_eq!(call(sample_buffer_info, &info), 0, "nothing loaded yet");
+        call(load_sample_buffer, &[s, 0, data, 100]);
+        wait(110);
+        assert_eq!(call(sample_buffer_info, &info), 0, "plays");
+        // two breaks, each too short alone (with the time the test itself takes)
+        play_out();
+        assert_eq!(call(sample_buffer_info, &info), 0, "just ran dry");
+        wait(60);
+        call(load_sample_buffer, &[s, 1, data, 100]);
+        assert_eq!(call(sample_buffer_info, &info), 0, "plays again");
+        play_out();
+        wait(60);
+        assert_eq!(call(sample_buffer_info, &info), 1, "60 + 60 ms");
+        assert_eq!(call(sample_buffer_info, &info), 0, "told once");
+        // stopped: no break
+        call(stop_sample, &[s]);
+        wait(110);
+        assert_eq!(call(sample_buffer_info, &info), 0, "stopped");
+        call(resume_sample, &[s]);
+        assert_eq!(call(sample_buffer_info, &info), 0, "stopped time does not count");
+        // the end is loaded: nothing to report however long it is over
+        call(load_sample_buffer, &[s, 0, data, 100]);
+        call(load_sample_buffer, &[s, 1, 0, 0]);
+        play_out();
+        wait(110);
+        assert_eq!(call(sample_buffer_info, &info), 0, "over");
+        assert_eq!(call(sample_status, &[s]), SMP_DONE);
         call(release_sample_handle, &[s]);
     }
 

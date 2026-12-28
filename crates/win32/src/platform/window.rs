@@ -887,11 +887,23 @@ pub fn close_gl() {
     });
 }
 
-/// The calling thread draws no more (it was ended, or the program ends): its GL context is
-/// deleted; the window's too when the program ends, after those sharing it.
+/// The calling thread draws no more (it is over, or the program ends): what it made with GL is
+/// deleted, and its context kept for the next thread; when the program ends the context is
+/// deleted, and the window's too, after those sharing it.
 pub fn close_here() {
+    if SHARED.with_borrow(|s| s.is_some()) {
+        super::d3d::thread_gone();
+    }
     if let Some(s) = SHARED.take() {
-        s.close();
+        // under the lock: `close_here` of the window's thread clears `SPARE` after `CLOSING`
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if CLOSING.load(Ordering::SeqCst) {
+            drop(spare);
+            s.close();
+        } else if let Some(parts) = s.give_back() {
+            spare.push(parts);
+            SPARE_CV.notify_all();
+        }
     }
     if !CLOSING.load(Ordering::SeqCst) || !on_main() {
         return;

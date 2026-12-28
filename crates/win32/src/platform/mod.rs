@@ -338,6 +338,8 @@ impl MemoryCopy {
         for (lo, bytes) in &self.parts {
             m.slice(*lo, bytes.len()).copy_from_slice(bytes);
         }
+        drop(h);
+        kernel32::forget_stacks();
     }
 
     /// A dword of the copy (0 outside it).
@@ -1308,6 +1310,12 @@ pub fn thread_stack() -> (u32, u32) {
     let hi = lo + (1 << 20);
     init_tib(tib, lo, hi);
     (tib, hi)
+}
+
+/// A thread that is over gives back what `thread_stack` made.
+pub fn free_thread_stack((tib, hi): (u32, u32)) {
+    free(tib);
+    free(hi - (1 << 20));
 }
 
 /// Guest state for a new thread: its own TIB and a 1 MB stack from `thread_stack`.

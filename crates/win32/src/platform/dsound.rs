@@ -81,6 +81,8 @@ struct Voice {
     next: VecDeque<(u32, u32)>,
     /// buffers played to their end since the last `sample_take_done`
     done: u32,
+    /// when the last buffer was over with none queued behind it (`kernel32::guest_us`)
+    over_at: Option<u64>,
 }
 
 impl Voice {
@@ -103,6 +105,7 @@ impl Voice {
             loops: 0,
             next: VecDeque::new(),
             done: 0,
+            over_at: None,
         }
     }
 
@@ -209,6 +212,7 @@ impl Voice {
                     self.playing = false;
                     self.pos = 0.0;
                     self.done += 1;
+                    self.over_at = Some(super::kernel32::guest_us());
                     break;
                 }
             }
@@ -1281,6 +1285,11 @@ pub fn sample_take_done(key: u32) -> u32 {
         .voices
         .get_mut(&key)
         .map_or(0, |v| std::mem::take(&mut v.done))
+}
+
+/// When the voice played its last buffer to the end (`kernel32::guest_us`).
+pub fn sample_over_at(key: u32) -> Option<u64> {
+    mixer().voices.get(&key).and_then(|v| v.over_at)
 }
 
 /// Change a playing voice's gain and rate.

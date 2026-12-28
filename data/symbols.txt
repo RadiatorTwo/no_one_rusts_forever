@@ -4,6 +4,7 @@
 
 # lithtech.exe
 0x401850 LoadBink  LoadLibraryA of Binkw32.dll; when it fails there are no films
+0x401d30 OpenFilm  BinkOpen with the engine's flags; Bink's film goes to +18h, its flags lie at +20h in there (hooked)
 0x4023a0 DrawFilmFrame  A film's picture through an off-screen surface, Blt to the back buffer
 0x408c50 RenderCamera  Draw the world through a camera object
 0x413af0 UpdateClientShell  Once a frame: the local server's update, then the messages it sent
