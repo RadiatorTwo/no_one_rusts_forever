@@ -7,15 +7,21 @@
 //! Addresses are the reference version's (`Us(0x...)`), `.at()` gives their place in the
 //! version that runs. Write what you learn about each function into data/symbols.txt.
 
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
 use recomp::rt::{call_original, Cpu, Hook, EAX, ECX, ESP};
 use recomp::ver::Us;
 use win32::platform::{arg, guest_call, mem};
+
+use crate::wide::{PLAYER_CAMERA, SHELL};
 
 /// Every hook: (address in the version that runs, function).
 pub fn all() -> Vec<(u32, Hook)> {
     let table: &[(Us, Hook)] = &[
         // (FRAME_WAIT, frame_wait),
         (UPDATE_MUZZLE_FLASH, update_muzzle_flash),
+        (UPDATE_TRACER, update_tracer),
+        (ADD_PIECE, add_piece),
         (SERVER_UPDATE, server_update),
         (UPDATE_SERVER_SOUNDS, update_server_sounds),
         (UPDATE_CLIENT_WORLD, update_client_world),
@@ -59,6 +65,162 @@ fn update_muzzle_flash(c: &mut Cpu) {
     let particles = mem().rd32(flash + FLASH_PARTICLES);
     if particles != 0 && mem().rd32(flash + FLASH_HIDDEN) == 0 {
         guest_call(c, PARTICLE_CULL_SPHERE.at(), &[particles]);
+    }
+}
+
+/// cshell.dll 0x100b8ff0: moves a bullet's tracer on and adds a piece to its ribbon (one for
+/// every frame). thiscall, the tracer in ecx, no arguments. Answers 0 when the tracer is over.
+const UPDATE_TRACER: Us = Us(0x510b_8ff0);
+/// cshell.dll 0x100a6370: adds a piece to a ribbon. thiscall, the ribbon in ecx; 0x58 bytes of
+/// arguments, first the piece's two ends (three floats each). Answers 1 if it is there.
+const ADD_PIECE: Us = Us(0x510a_6370);
+
+/// The ribbon in the tracer
+const RIBBON: u32 = 0x84;
+/// In the ribbon: its place (where the tracer begins), its rotation (x, y, z, w), how many
+/// parts a new piece has (a byte), whether the ribbon's rotation is used instead of the
+/// camera's, and the list of its pieces. A tracer's width lies along the rotation's up axis.
+const RIBBON_PLACE: u32 = 0x34;
+const RIBBON_ROTATION: u32 = 0x40;
+const RIBBON_PARTS: u32 = 0xd5;
+const RIBBON_OWN_ROTATION: u32 = 0xe0;
+const RIBBON_PIECES: u32 = 0x104;
+/// In a piece: the list of its points
+const PIECE_POINTS: u32 = 0x48;
+/// In a point: its place from the ribbon's (three floats), the inner and the outer colour (six)
+const POINT_COLOURS: u32 = 0xc;
+
+/// In the tracer: the way it flies (three floats)
+const TRACER_WAY: u32 = 0x60;
+/// In a camera: its place (three floats)
+const CAMERA_PLACE: u32 = 0x16c;
+
+/// How far from its beginning a tracer has its full brightness. It begins about 17 units
+/// from the eye.
+const TRACER_FADE: f32 = 25.0;
+
+/// The ribbon of the tracer that is being moved on (0: none)
+static TRACER_RIBBON: AtomicU32 = AtomicU32::new(0);
+
+/// What a list of the game holds, oldest first (`head`: the last entry and the first one; an
+/// entry: the one before, the next, what it holds).
+fn held(head: u32) -> Vec<u32> {
+    let m = mem();
+    let mut all = Vec::new();
+    let mut entry = m.rd32(head + 4);
+    while entry != 0 && entry != head {
+        all.push(m.rd32(entry + 8));
+        entry = m.rd32(entry + 4);
+    }
+    all
+}
+
+fn floats<const N: usize>(a: u32) -> [f32; N] {
+    std::array::from_fn(|i| f32::from_bits(mem().rd32(a + 4 * i as u32)))
+}
+
+fn set_floats(a: u32, v: &[f32]) {
+    for (i, x) in v.iter().enumerate() {
+        mem().wr32(a + 4 * i as u32, x.to_bits());
+    }
+}
+
+fn length(v: [f32; 3]) -> f32 {
+    v.iter().map(|x| x * x).sum::<f32>().sqrt()
+}
+
+/// The rotation (x, y, z, w) whose up axis is square to the way a tracer flies and to the way
+/// from the eye to it: a ribbon as wide as that axis faces the eye. None if the eye looks
+/// exactly along the tracer.
+fn facing_the_eye(way: [f32; 3], from_the_eye: [f32; 3]) -> Option<[f32; 4]> {
+    let ([a, b, c], [x, y, z]) = (way, from_the_eye);
+    let up = [b * z - c * y, c * x - a * z, a * y - b * x];
+    let long = length(up);
+    if long < 1e-3 * length(way) * length(from_the_eye) || long == 0.0 {
+        return None;
+    }
+    // the axis has no sign (the ribbon is the same on both sides); up is far from half a turn
+    let [x, y, z] = up.map(|v| v / long * if up[1] < 0.0 { -1.0 } else { 1.0 });
+    // the shortest turn from (0, 1, 0) to it
+    let k = (2.0 * (1.0 + y)).sqrt();
+    Some([z / k, 0.0, -x / k, k / 2.0])
+}
+
+/// How bright a tracer is at a distance from its beginning
+fn tracer_brightness(distance: f32) -> f32 {
+    (distance / TRACER_FADE).clamp(0.0, 1.0)
+}
+
+/// Where between the ends of a piece (places from the tracer's beginning) the full brightness
+/// begins; none if it does not begin within the piece.
+fn full_brightness(from: [f32; 3], to: [f32; 3]) -> Option<[f32; 3]> {
+    let (a, b) = (length(from), length(to));
+    let t = (TRACER_FADE - a) / (b - a);
+    (a < TRACER_FADE && TRACER_FADE < b)
+        .then(|| std::array::from_fn(|i| from[i] + (to[i] - from[i]) * t))
+}
+
+/// A tracer begins softly (in the original with a hard vertical edge near the gun: the game
+/// held the ribbon's width upright on the screen, so that a slanting one ended in an upright
+/// cut, and drew its beginning as bright as the rest). The ribbon's own way to lie across the
+/// screen is no help: it goes by the tracer's way in the camera's view, which is almost straight
+/// ahead, and the gun's kick turned the ribbon on its edge.
+fn update_tracer(c: &mut Cpu) {
+    let tracer = c.r[ECX];
+    let ribbon = tracer.wrapping_add(RIBBON);
+    TRACER_RIBBON.store(ribbon, Relaxed);
+    call_original(c, UPDATE_TRACER.at());
+    TRACER_RIBBON.store(0, Relaxed);
+    if c.r[EAX] == 0 {
+        return;
+    }
+    let m = mem();
+    let camera = m.rd32(m.rd32(SHELL.at()) + PLAYER_CAMERA);
+    if camera != 0 {
+        let eye: [f32; 3] = floats(camera + CAMERA_PLACE);
+        let place: [f32; 3] = floats(ribbon + RIBBON_PLACE);
+        let from_the_eye = std::array::from_fn(|i| place[i] - eye[i]);
+        if let Some(rotation) = facing_the_eye(floats(tracer + TRACER_WAY), from_the_eye) {
+            set_floats(ribbon + RIBBON_ROTATION, &rotation);
+            m.wr32(ribbon + RIBBON_OWN_ROTATION, 1);
+        }
+    }
+    // the game has just set the colours anew; they are added to the picture, black is nothing
+    for piece in held(ribbon + RIBBON_PIECES) {
+        for point in held(piece + PIECE_POINTS) {
+            let k = tracer_brightness(length(floats(point)));
+            let colours: [f32; 6] = floats(point + POINT_COLOURS);
+            set_floats(point + POINT_COLOURS, &colours.map(|x| x * k));
+        }
+    }
+}
+
+/// A tracer's piece is as long as the bullet flies in a frame. One that reaches beyond the soft
+/// beginning gets a point where that ends, so that it looks the same at every frame rate.
+fn add_piece(c: &mut Cpu) {
+    let ribbon = c.r[ECX];
+    let m = mem();
+    let place: [f32; 3] = floats(ribbon + RIBBON_PLACE);
+    let end = |k| std::array::from_fn(|i| f32::from_bits(arg(c, k + i as u32)) - place[i]);
+    let middle = if ribbon == TRACER_RIBBON.load(Relaxed) {
+        full_brightness(end(0), end(3))
+    } else {
+        None
+    };
+    let Some(middle) = middle else {
+        return call_original(c, ADD_PIECE.at());
+    };
+    let parts = m.rd8(ribbon + RIBBON_PARTS);
+    m.wr8(ribbon + RIBBON_PARTS, 2);
+    call_original(c, ADD_PIECE.at());
+    m.wr8(ribbon + RIBBON_PARTS, parts);
+    if c.r[EAX] == 0 {
+        return;
+    }
+    if let Some(&piece) = held(ribbon + RIBBON_PIECES).last() {
+        if let [_, point, _] = held(piece + PIECE_POINTS)[..] {
+            set_floats(point, &middle);
+        }
     }
 }
 
@@ -314,5 +476,37 @@ mod tests {
         }
         // the loading screen's, measured
         assert_eq!(cut(whole_ms(0.123999596, 0.123999596)), 124);
+    }
+
+    #[test]
+    fn a_tracer_faces_the_eye() {
+        let dot = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| a[i] * b[i]).sum::<f32>();
+        for way in [[0.24, -0.47, -0.85], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.1, 0.0]] {
+            for from in [[1.2, -11.2, -13.3], [5.0, 0.0, 3.0], [-4.0, 9.0, 1.0]] {
+                let [x, y, z, w] = facing_the_eye(way, from).unwrap();
+                assert!((x * x + y * y + z * z + w * w - 1.0).abs() < 1e-5);
+                // the rotation's up axis
+                let up = [2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)];
+                assert!((length(up) - 1.0).abs() < 1e-5);
+                assert!(dot(up, way).abs() < 1e-5 && dot(up, from).abs() < 1e-4, "{way:?} {from:?}");
+            }
+        }
+        assert_eq!(facing_the_eye([0.0, 0.0, 1.0], [0.0, 0.0, 9.0]), None);
+        assert_eq!(facing_the_eye([0.0, 0.0, 1.0], [0.0; 3]), None);
+    }
+
+    #[test]
+    fn a_tracer_begins_softly() {
+        assert_eq!(tracer_brightness(0.0), 0.0);
+        assert_eq!(tracer_brightness(TRACER_FADE / 2.0), 0.5);
+        assert_eq!(tracer_brightness(TRACER_FADE * 9.0), 1.0);
+        let at = |x| [0.0, x, 0.0];
+        // a long first piece (few frames in a second) is parted where the full brightness begins
+        assert_eq!(full_brightness(at(0.0), at(80.0)), Some(at(TRACER_FADE)));
+        assert_eq!(full_brightness(at(20.0), at(60.0)), Some(at(TRACER_FADE)));
+        // pieces within the soft beginning and beyond it are not
+        assert_eq!(full_brightness(at(0.0), at(20.0)), None);
+        assert_eq!(full_brightness(at(60.0), at(80.0)), None);
+        assert_eq!(full_brightness(at(5.0), at(5.0)), None);
     }
 }

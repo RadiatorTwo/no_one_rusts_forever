@@ -157,14 +157,14 @@ fn follow_window(c: &mut Cpu) {
 /// cshell.dll: the client's interface (a table of functions), the shell and the interface
 /// manager
 const CLIENT: Us = Us(0x5111_a9bc);
-const SHELL: Us = Us(0x5111_a9a0);
+pub(crate) const SHELL: Us = Us(0x5111_a9a0);
 const INTERFACE: Us = Us(0x5111_96b4);
 /// In the client's interface: GetRenderMode, SetRenderMode, SetObjectScale (cdecl)
 const GET_RENDER_MODE: u32 = 0x74;
 const SET_RENDER_MODE: u32 = 0x78;
 const SET_OBJECT_SCALE: u32 = 0x26c;
 /// In the shell: the player's camera and the menus'
-const PLAYER_CAMERA: u32 = 0x3_0a14;
+pub(crate) const PLAYER_CAMERA: u32 = 0x3_0a14;
 const INTERFACE_CAMERA: u32 = 0x3_0a18;
 /// In the interface manager: the renderer is being changed, and the film that plays (0: none)
 const SWITCHING_MODE: u32 = 0x1_ee84;

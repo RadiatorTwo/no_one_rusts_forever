@@ -65,6 +65,11 @@
 0x100a2220 InitWeaponBindings  Load the hotkey icons of the ten weapon keys; reads BindingIconAlpha, BindingIconSize
 0x100a2470 DrawWeaponBindings  Column of weapon icons at the right edge; nothing if BindingIconAlpha is below 0.1
 0x100ca410 UpdatePlayerWeapon  First person weapon: place, state, then the muzzle flash
+0x100a5c00 RibbonInit  "PolyLine": copies the init struct; +34h place, +40h rotation, +D5h parts of a new piece (byte), +DCh width along the up axis, +E0h own rotation instead of the camera's, +104h list of pieces
+0x100a6370 RibbonAddPiece  thiscall, 58h bytes by value: ends, four colours, alphas, lifetimes; a piece's points at +48h: place, inner and outer colour, alpha, width +28h (hooked)
+0x100a6b50 RibbonDraw  thiscall, the canvas; +DCh width along the up axis, +D8h along the right one, else across the way in the camera's view
+0x100a8950 RibbonUpdate  Sets the points' colours anew by the piece's age (for adding: times alpha), removes old pieces
+0x100b8ff0 UpdateTracer  thiscall; ribbon +84h, start +3Ch, way +60h, life +70h, speed +74h; one piece a frame; 0 when it is over (hooked)
 0x100cbd20 UpdateMuzzleFlash  Show and place the flash while its duration lasts, else hide it (hooked)
 0x100cbe60 StartMuzzleFlash  Remember the time of the shot (weapon +1738h)
 0x100cc3e0 DecrementAmmo  One round less after a shot, unless infinite; reload when the magazine is empty

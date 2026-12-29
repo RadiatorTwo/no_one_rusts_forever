@@ -183,9 +183,8 @@ this order:
 2. VSync and Max FPS: done on 2026-12-29 ("VSync and Max FPS"). Open: fullscreen.
 3. Widescreen and high resolution: done on 2026-12-29 ("Widescreen and high resolution").
    The dark wedge at the left edge of the hall is the turning UNITY emblem, no fault.
-4. **The bullet tracer's hard edge** is the original's: cshell.dll 0x100b9313 sets a flag that
-   aligns the ribbon to the camera's up axis. Clearing it and fading the start colour removes
-   the edge (`target/re_resolution/tracer_before_after.png`). Not built in.
+4. The bullet tracer's hard edge: done on 2026-12-29 ("The bullet's tracer" under the muzzle
+   flash).
 5. Smoother cutscene cameras ("Open" under "Game speed at every frame rate"); then section 4.
 
 For the user to judge: the music (`target/dmusic_play/menu.wav`, `mission.wav`) and the films by
@@ -358,8 +357,21 @@ lost; a new EXE compiles 15 to 30 s first, which a time limit must allow for.
    sheet.py). Before, shot 1 has none; now it has. Shots 2 and 3 have it in both, with the
    same centre and radius. Checked with the revolver only.
 
-   The bullet's tracer has a hard vertical edge near the gun (third row of
-   `target/re_play/flashA.png`): the original's, see item 4 of "What is next".
+   **The bullet's tracer** had a hard vertical edge near the gun, in the original too
+   (2026-12-29: gone, `target/aa/c1.png`). A tracer is a ribbon with one piece for every frame,
+   3.5 units wide, drawn by adding. cshell.dll 0x100b9313 lays its width along the camera's up
+   axis, so a slanting ribbon ended in an upright cut. `update_tracer` and `add_piece`
+   (`src/hooks.rs`) now
+   - give the ribbon a rotation of its own whose up axis is square to the tracer and to the way
+     from the eye. Only clearing the flag (the experiment of 2026-12-27) is not enough: the game
+     then goes by the tracer's way in the camera's view, almost straight ahead, and the gun's
+     kick turned the ribbon on its edge for some frames;
+   - let the brightness grow over the first 25 units. It goes by the distance, not by the
+     pieces: those are 20 units long at 250 pictures a second and 170 at 30. A long one gets a
+     point more where the full brightness begins.
+   Checked in UNITY's hall with weapons 2 and 7, looking down and up, at 5, 8, 14, 25 and 33 ms
+   a picture, in 4:3, 16:9 and 21:9. Not looked at: the tracers of other people's shots (the
+   same function) and Linux.
 
 Also learned:
 
