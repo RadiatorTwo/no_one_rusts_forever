@@ -1667,7 +1667,8 @@ fn s_get_pixel_format(c: &mut Cpu) -> u32 {
 fn s_lock(c: &mut Cpu) -> u32 {
     let (this, r, desc) = (arg(c, 0), rect(arg(c, 1)), arg(c, 2));
     note_call(c, "Lock", r);
-    if !r.is_some_and(|r| super::d3d::lock_part(this, r)) {
+    let part = r.is_some_and(|r| super::d3d::lock_part(this, r));
+    if !part && !super::d3d::lock_picture(this) {
         sync(this);
     }
     let d = dd();
@@ -1693,7 +1694,7 @@ fn s_unlock(c: &mut Cpu) -> u32 {
         changed(&d);
     }
     drop(d);
-    super::d3d::unlock_part(arg(c, 0), stamp);
+    super::d3d::unlock(arg(c, 0), stamp);
     OK
 }
 

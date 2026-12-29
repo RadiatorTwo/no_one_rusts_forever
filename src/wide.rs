@@ -408,8 +408,8 @@ fn scope_sides(camera: u32) {
     let (w, h) = (w as i32, h as i32);
     let side = (w - h * 4 / 3) / 2;
     if side > 0 {
-        d3d::black([0, 0, side, h]);
-        d3d::black([w - side, 0, w, h]);
+        d3d::fill_drawn([0, 0, side, h], 0);
+        d3d::fill_drawn([w - side, 0, w, h], 0);
     }
 }
 

@@ -8,6 +8,11 @@
 0x4023a0 DrawFilmFrame  A film's picture through an off-screen surface, Blt to the back buffer
 0x408c50 RenderCamera  Draw the world through a camera object
 0x413af0 UpdateClientShell  Once a frame: the local server's update, then the messages it sent
+0x40cde0 DrawString  Client interface +198h; draws a text with the CPU, locks the whole screen for it
+0x40cef0 DrawSurfaceSolidColor  Client interface +1A0h, through 0x40d060; with the CPU
+0x40d060 DrawSurface  Blit by the renderer for plain and keyed copies onto the screen, else Lock and CPU
+0x40d5e0 DrawSurfaceMasked  Client interface +19Ch, through 0x40d060; with the CPU
+0x40e800 FillRect  Client interface +1CCh: surface, rectangle, colour; locks the whole screen (hooked)
 0x411510 RenderView  Draw world or menu objects through a camera: fields of view +198h/+19Ch, rectangle +188h, whole screen +1A0h (hooked)
 0x415b70 UpdateWorldTextures  Move the world's animated textures by the server's step as the client was told it (shell +1Ch; time +18h), in whole milliseconds (0x415b83)
 0x415bd0 UpdateClientWorld  Once a frame, after cshell has drawn: models, particle systems and other objects (hooked)
@@ -28,7 +33,10 @@
 0x471480 UpdateServerSounds  First of a step (from 0x4717e1): step +6B0h, game time +6CCh and last time +6D8h are written already (hooked)
 0x471630 ServerUpdate  The server's frame (flags, client time); last time +6D8h, game time +6CCh, step +6B0h (hooked)
 0x471782 ClampServerStep  Step at least 0.01 s and at most 0.2 s, then added to the game time
+0x45d540 ToPixel  thiscall, converter (client [0x4ae260] +1600h): pixel format, colour, where the pixel goes
 0x48fd90 ftol  Cut a float to a whole number; times 1000 before it for every animation step
+0x4ae0a0 ScreenSurface  Stands for the screen in calls with a surface: width +10h, height +14h
+0x4ae1d8 ScreenFormat  The screen's pixel format
 0x4b0e0c ScreenWidth  As the renderer was started
 0x4b0e10 ScreenHeight  As the renderer was started
 0x4b0e14 RendererRuns  Flag

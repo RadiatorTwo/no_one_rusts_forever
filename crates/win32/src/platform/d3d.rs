@@ -16,6 +16,8 @@
 //! Reading the picture back stalls until the GPU is done, so only a reader causes it: a fill of
 //! the whole target drops the picture (`discard`), and what DirectDraw writes into a target
 //! that is in step GL repeats (`repeat_fill`, `repeat_blit`) instead of loading all of it.
+//! In a window larger than the target the pixels are coarser than the picture, so loading them
+//! would blur it: after a Lock only the pixels the game changed go into it (`lock_picture`).
 //! `--readback-log` counts what still moves, with the game's calls behind it; `--mem-log` what
 //! takes memory.
 //!
@@ -2299,6 +2301,13 @@ struct Render {
     /// the rectangle locked by `lock_part`, and whether one was since the last flip
     part: Option<[i32; 4]>,
     parted: bool,
+    /// the target's pixels as `lock_picture` gave them out, until the Unlock
+    locked: Option<Vec<u8>>,
+    /// while `ahead`: the target's pixels hold the picture as well (nothing was drawn since
+    /// `lock_picture` read it)
+    read: bool,
+    /// the pixels the game changed in a Lock, on their way into the framebuffer
+    changed: Option<glow::Texture>,
     /// draws `copy_exact`'s copies, made with the first: program, `dst`, `src`, `rows`
     copier: Option<Copier>,
 }
@@ -2423,7 +2432,10 @@ pub fn flush(surface: u32) {
                 r.as_mut().map(|r| {
                     // a part locked and perhaps written already is newer than the picture
                     r.put_part(gl, &info);
-                    r.write_back(gl, &info, [0, 0, info.w as i32, info.h as i32]);
+                    r.put_changed(gl, &info);
+                    if !r.read {
+                        r.write_back(gl, &info, [0, 0, info.w as i32, info.h as i32]);
+                    }
                     r.ahead = false;
                 })
             })
@@ -2452,13 +2464,15 @@ pub fn discard(surface: u32) {
                 r.flush_batch(gl);
                 r.ahead = false;
                 r.part = None;
+                r.locked = None;
             }
         })
     });
 }
 
 /// A DirectDraw fill of a part `r` (inside the surface) of a picture not written back, by GL.
-/// False when the pixels have to be written back for it.
+/// False when the pixels have to be written back for it: only where they are the framebuffer's
+/// and would not come back exactly.
 pub fn fill(surface: u32, r: [i32; 4], color: u32) -> bool {
     if !ahead(surface) {
         return false;
@@ -2469,34 +2483,24 @@ pub fn fill(surface: u32, r: [i32; 4], color: u32) -> bool {
     with_gl(|gl| {
         RENDER.with_borrow_mut(|rd| {
             rd.as_mut().is_some_and(|rd| {
-                let exact = rd.exact(&info);
-                if exact {
+                let can = rd.exact(&info) || !rd.one_to_one();
+                if can {
                     rd.fill(gl, &info, r, color);
                 }
-                exact
+                can
             })
         })
     })
     .unwrap_or(false)
 }
 
-/// Fill `r` (the game's pixels) of the picture being drawn with black, over what was drawn so
-/// far (what lies beside a view that does not reach the sides).
-pub fn black(r: [i32; 4]) {
+/// Fill `r` (the game's pixels, inside the target) of the picture being drawn with a pixel's
+/// colour (0: black), over what was drawn so far. For a port's hooks: beside a view that does not
+/// reach the sides, or instead of a function of the game that locks the picture to fill a part.
+/// False when there is no drawn picture on the GPU, or its pixels have to be written for it.
+pub fn fill_drawn(r: [i32; 4], color: u32) -> bool {
     let target = RENDER.with_borrow(|rd| rd.as_ref().map_or(0, |rd| rd.target));
-    if !ahead(target) {
-        return;
-    }
-    let Some(info) = ddraw::info(target) else {
-        return;
-    };
-    with_gl(|gl| {
-        RENDER.with_borrow_mut(|rd| {
-            if let Some(rd) = rd {
-                rd.fill(gl, &info, r, 0);
-            }
-        })
-    });
+    fill(target, r, color)
 }
 
 /// DirectDraw changed the pixels of `surface` (their stamps before and after): when the
@@ -2561,7 +2565,7 @@ pub fn repeat_blit(
 }
 
 /// Lock of the rectangle `r` of a picture not written back: only that part is written to the
-/// pixels, the picture stays on the GPU (`unlock_part` puts the part back into it). Once a
+/// pixels, the picture stays on the GPU (`unlock` puts the part back into it). Once a
 /// picture and for a small part: many small reads would each wait for the GPU. False: write
 /// all of it back.
 pub fn lock_part(surface: u32, r: [i32; 4]) -> bool {
@@ -2592,10 +2596,41 @@ pub fn lock_part(surface: u32, r: [i32; 4]) -> bool {
     .unwrap_or(false)
 }
 
-/// Unlock after `lock_part`: the part's pixels into the picture. Nothing without one.
-pub fn unlock_part(surface: u32, stamp: u32) {
-    let open = ahead(surface)
-        && RENDER.with_borrow(|r| r.as_ref().is_some_and(|r| r.part.is_some()));
+/// Lock of a picture not written back whose framebuffer is larger than the target: the pixels
+/// get the picture, which stays on the GPU, and `unlock` puts what the game changed into it.
+/// False: write it back and load it again (nothing is lost where the pixels are the same).
+pub fn lock_picture(surface: u32) -> bool {
+    if !ahead(surface) {
+        return false;
+    }
+    let Some(info) = ddraw::info(surface).filter(|i| matches!(i.bpp, 16 | 32)) else {
+        return false;
+    };
+    with_gl(|gl| {
+        RENDER.with_borrow_mut(|rd| {
+            rd.as_mut().is_some_and(|rd| {
+                if rd.one_to_one() {
+                    return false;
+                }
+                // a Lock within another
+                rd.put_changed(gl, &info);
+                if !rd.read {
+                    rd.write_back(gl, &info, [0, 0, info.w as i32, info.h as i32]);
+                    rd.read = true;
+                }
+                let bytes = (info.h * info.pitch) as usize;
+                rd.locked = Some(mem().slice(info.pixels, bytes).to_vec());
+                true
+            })
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// Unlock after `lock_part` or `lock_picture`: what was written goes into the picture. Nothing
+/// without one.
+pub fn unlock(surface: u32, stamp: u32) {
+    let open = ahead(surface) && RENDER.with_borrow(|r| r.as_ref().is_some_and(|r| r.open()));
     if !open {
         return;
     }
@@ -2606,6 +2641,7 @@ pub fn unlock_part(surface: u32, stamp: u32) {
         RENDER.with_borrow_mut(|r| {
             if let Some(r) = r {
                 r.put_part(gl, &info);
+                r.put_changed(gl, &info);
                 r.stamp = stamp;
             }
         })
@@ -2664,6 +2700,9 @@ pub fn show(stamp: u32) {
             r.stamp = stamp;
             r.shown = true;
             r.parted = false;
+            // the flip gave the target other pixels
+            r.read = false;
+            r.locked = None;
             (r.color, r.phys, r.size)
         })
     });
@@ -3091,7 +3130,7 @@ impl Render {
         let blits = self.blits.into_values().map(|t| t.tex);
         // SAFETY: plain GL calls on objects made with this thread's context
         unsafe {
-            for t in textures.chain(blits).chain([self.low, self.color]) {
+            for t in textures.chain(blits).chain([self.low, self.color]).chain(self.changed) {
                 gl.delete_texture(t);
             }
             for b in self.ms_color.into_iter().chain([self.depth]) {
@@ -3178,6 +3217,9 @@ impl Render {
                 moving: Vec::new(),
                 part: None,
                 parted: false,
+                locked: None,
+                read: false,
+                changed: None,
                 copier: None,
             }
         }
@@ -3277,6 +3319,7 @@ impl Render {
             self.stamp = 0;
             self.ahead = false;
             self.part = None;
+            self.locked = None;
             self.applied = None;
             unsafe {
                 let (pw, ph) = (phys.0 as i32, phys.1 as i32);
@@ -3364,9 +3407,10 @@ impl Render {
         }
         // the framebuffer and viewport are set where GL draws (`apply`, `clear`), not at every
         // draw (two driver calls each, hundreds of thousands a second)
-        if self.stamp != info.stamp && self.ahead && self.part.is_some() {
-            // a part locked here and unlocked by another thread
+        if self.stamp != info.stamp && self.ahead && self.open() {
+            // locked here and unlocked by another thread
             self.put_part(gl, info);
+            self.put_changed(gl, info);
             self.stamp = info.stamp;
         }
         if self.stamp != info.stamp {
@@ -3501,10 +3545,69 @@ impl Render {
         }
     }
 
+    /// Whether a Lock by `lock_part` or `lock_picture` has not been put into the picture yet.
+    fn open(&self) -> bool {
+        self.part.is_some() || self.locked.is_some()
+    }
+
+    /// What the game changed since `lock_picture`, from the target's pixels into the
+    /// framebuffer; the rest of the picture stays as fine as it was drawn.
+    fn put_changed(&mut self, gl: &glow::Context, info: &ddraw::Info) {
+        let Some(old) = self.locked.take() else { return };
+        let (w, bytes) = (info.w as usize, info.bpp as usize / 8);
+        let new = mem().slice(info.pixels, old.len());
+        let differs = |x: usize, y: usize| {
+            let at = y * info.pitch as usize + x * bytes;
+            old[at..at + bytes] != new[at..at + bytes]
+        };
+        // the rectangle around the changed pixels
+        let (mut x0, mut x1, mut y0, mut y1) = (w, 0, 0, 0);
+        for y in 0..info.h as usize {
+            let row = y * info.pitch as usize..y * info.pitch as usize + w * bytes;
+            if old[row.clone()] == new[row] {
+                continue;
+            }
+            if x1 == 0 {
+                y0 = y;
+            }
+            y1 = y + 1;
+            x0 = (0..x0).find(|&x| differs(x, y)).unwrap_or(x0);
+            x1 = (x1..w).rfind(|&x| differs(x, y)).map_or(x1, |x| x + 1);
+        }
+        if x1 == 0 {
+            return;
+        }
+        self.flush_batch(gl);
+        let part = ddraw::Info {
+            w: (x1 - x0) as u32,
+            h: (y1 - y0) as u32,
+            pixels: info.pixels + y0 as u32 * info.pitch + (x0 * bytes) as u32,
+            palette: None,
+            ..*info
+        };
+        // the others are transparent
+        rgba_into(&mut self.moving, &part, false, None);
+        for (k, px) in self.moving.iter_mut().enumerate() {
+            let (x, y) = (x0 + k % (x1 - x0), y0 + k / (x1 - x0));
+            *px = *px & 0x00ff_ffff | if differs(x, y) { 0xff00_0000 } else { 0 };
+        }
+        let tex = *self.changed.get_or_insert_with(|| super::gl::texture(gl, false));
+        super::gl::upload(gl, tex, &self.moving, part.w, part.h);
+        self.params.remove(&tex);
+        self.applied = None;
+        let read = self.read;
+        let dr = [x0, y0, x1, y1].map(|v| v as i32);
+        self.quad(gl, tex, (part.w, part.h), dr, [0, 0, part.w as i32, part.h as i32]);
+        // the texture is used again
+        self.flush_batch(gl);
+        self.read = read;
+    }
+
     /// Fill the rectangle `r` (inside the target) with a pixel's colour, as loading such pixels
     /// would: beside all of the target (widescreen) it is black.
     fn fill(&mut self, gl: &glow::Context, info: &ddraw::Info, r: [i32; 4], color: u32) {
         self.flush_batch(gl);
+        self.read = false;
         self.applied = None;
         let (x0, y0) = self.edge(r[0] as f32, r[1] as f32);
         let (x1, y1) = self.edge(r[2] as f32, r[3] as f32);
@@ -3709,6 +3812,7 @@ impl Render {
                 gl.color_mask(true, true, true, true);
                 mask |= glow::COLOR_BUFFER_BIT;
                 self.ahead = true;
+                self.read = false;
             }
             if flags & 2 != 0 {
                 gl.clear_depth_f32(z);
@@ -3855,6 +3959,19 @@ impl Render {
         key: Option<(u32, u32)>,
     ) {
         let tex = self.blit_source(gl, src, info, key);
+        self.quad(gl, tex, (info.w, info.h), dr, sr);
+    }
+
+    /// Queue the rectangle `sr` of a texture of `size` to the rectangle `dr`: its transparent
+    /// texels are not drawn.
+    fn quad(
+        &mut self,
+        gl: &glow::Context,
+        tex: glow::Texture,
+        size: (u32, u32),
+        dr: [i32; 4],
+        sr: [i32; 4],
+    ) {
         let sampler = Sampler {
             tex,
             params: [
@@ -3902,7 +4019,7 @@ impl Render {
             dr[2] as f32 - 0.5,
             dr[3] as f32 - 0.5,
         );
-        let (w, h) = (info.w as f32, info.h as f32);
+        let (w, h) = (size.0 as f32, size.1 as f32);
         let (u0, v0, u1, v1) = (
             sr[0] as f32 / w,
             sr[1] as f32 / h,
@@ -3939,6 +4056,7 @@ impl Render {
             }
         }
         self.ahead = true;
+        self.read = false;
     }
 
     /// A texture stage's sampler: the stage's texture with its filter and wrap.
@@ -4844,9 +4962,116 @@ mod tests {
         s.fill(target, None, 0);
         s.blt(target, None, art, None, false);
         assert_eq!(s.pixels(target), noise);
-        s.draw([0, 0, W, H], 0xff80_8080);
-        s.fill(target, Some([0, 0, 5, 5]), 0xf800);
-        assert!(!ahead(target), "a part cannot be filled exactly here");
+        free(p);
+    }
+
+    /// All pixels of the framebuffer, first row at the bottom.
+    #[cfg(windows)]
+    fn framebuffer() -> Vec<u32> {
+        let gl = gl::current().unwrap();
+        RENDER.with_borrow_mut(|r| {
+            let r = r.as_mut().unwrap();
+            r.flush_batch(&gl);
+            r.resolve(&gl);
+            let (w, h) = (r.phys.0 as i32, r.phys.1 as i32);
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            unsafe {
+                let from = if r.samples > 0 { r.resolve_fbo } else { r.fbo };
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(from));
+                gl.read_pixels(
+                    0,
+                    0,
+                    w,
+                    h,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut px)),
+                );
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(r.fbo));
+            }
+            px.chunks_exact(4).map(|p| u32::from_le_bytes(p.try_into().unwrap())).collect()
+        })
+    }
+
+    /// A window larger than the target: writing a few pixels of a drawn picture (Lock of all
+    /// of it, a fill of a part) leaves the rest as fine as it was drawn.
+    #[cfg(windows)]
+    #[test]
+    fn an_enlarged_picture_stays_fine() {
+        enlarged_and_written(0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_enlarged_picture_stays_fine_msaa() {
+        enlarged_and_written(4);
+    }
+
+    #[cfg(windows)]
+    fn enlarged_and_written(samples: u32) {
+        const K: i32 = 3;
+        let _guard = lock(&DEVICE_TEST);
+        let mut call = caller();
+        if !gl::make() {
+            return;
+        }
+        gl::MSAA.set(samples);
+        let p = alloc(0x400);
+        let target = surface(&mut call, p, (W, H), ddraw::RGB565);
+        let mut s = Scene::new(&mut call, target, p);
+        s.view = ((W * K) as u32, (H * K) as u32);
+        // art finer than the target's pixels: a texture of as many texels as the framebuffer
+        let art = surface(&mut s.call, p, (W * K, H * K), ddraw::RGB565);
+        s.lock(art, None, |a, pitch| {
+            for (x, y) in (0..(H * K) as u32).flat_map(|y| (0..(W * K) as u32).map(move |x| (x, y))) {
+                mem().wr16(a + y * pitch + 2 * x, if (x + y) % 2 == 0 { 0xffff } else { 0x001f });
+            }
+        });
+        s.draw([0, 0, W, H], 0xff00_0000);
+        s.blt(target, None, art, None, false);
+        let mut want = framebuffer();
+        assert!(want.contains(&0xffff_ffff) && want.contains(&0xffff_0000), "fine as drawn");
+        // the target's rectangle in the framebuffer
+        let paint = |want: &mut Vec<u32>, r: [i32; 4], c: u32| {
+            for y in (H - r[3]) * K..(H - r[1]) * K {
+                let row = (y * W * K) as usize;
+                want[row + (r[0] * K) as usize..row + (r[2] * K) as usize].fill(c);
+            }
+        };
+        let write = |r: [i32; 4], v: u16| {
+            move |a: u32, pitch: u32| {
+                for (x, y) in (r[1]..r[3]).flat_map(|y| (r[0]..r[2]).map(move |x| (x, y))) {
+                    mem().wr16(a + y as u32 * pitch + 2 * x as u32, v);
+                }
+            }
+        };
+        gl::moved();
+        s.lock(target, None, write([20, 10, 30, 12], 0xf800));
+        s.lock(target, None, write([40, 40, 41, 47], 0x07e0));
+        paint(&mut want, [20, 10, 30, 12], 0xff00_00ff);
+        paint(&mut want, [40, 40, 41, 47], 0xff00_ff00);
+        s.draw([0, 0, 2, 2], 0xffff_0000);
+        paint(&mut want, [0, 0, 2, 2], 0xff00_00ff);
+        assert!(framebuffer() == want, "{samples} samples: Lock");
+        assert_eq!(gl::moved(), (vec![W * H], vec![]), "read once, nothing loaded");
+        // (still to be shown from the GPU)
+        assert!(ahead(target));
+
+        s.fill(target, Some([50, 4, 60, 9]), 0x07e0);
+        paint(&mut want, [50, 4, 60, 9], 0xff00_ff00);
+        s.draw([2, 2, 4, 4], 0xffff_0000);
+        paint(&mut want, [2, 2, 4, 4], 0xff00_00ff);
+        assert!(framebuffer() == want, "{samples} samples: fill");
+        assert_eq!(gl::moved(), (vec![], vec![]));
+
+        // a Lock sees all that was drawn and written, also after nothing was changed in one
+        s.lock(target, None, |_, _| {});
+        let px = s.pixels(target);
+        let at = |x: i32, y: i32| px[(y * W + x) as usize];
+        assert_eq!([at(1, 1), at(3, 3), at(25, 11)], [0xf800; 3]);
+        assert_eq!([at(40, 43), at(55, 6)], [0x07e0; 2]);
+        assert!(framebuffer() == want, "{samples} samples: nothing changed");
+        gl::MSAA.set(0);
         free(p);
     }
 

@@ -402,10 +402,9 @@ Also learned:
 - Counted with `--readback-log` (new: every 2 s, reads and loads a flip with the game's
   address): menu 2 reads + 2 loads -> 1 + 1; mission 1 + 1 -> 0; start pictures 1 read + 2
   loads -> 0.
-- Left: the menu's Lock (1 read, 1 load a frame). DirectDraw cannot know that the game only
-  writes, and only one rectangle. **Next step:** a hook on 0x40e800 in `src/hooks.rs` that,
-  for the screen (surface 0x4ae0a0), fills by GL (`d3d::fill`). A start picture in a window
-  larger than the game's picture, or at 640x480, still loads once a frame.
+- The menu's Lock (1 read, 1 load a frame) is gone since 2026-12-29: the hook `fill_rect` on
+  0x40e800 (next section). A start picture in a window larger than the game's picture, or at
+  640x480, still loads once a frame.
 - The 180 to 235 pictures a second of 2026-12-26 were at 640x480 (`target/dis/
   autoexec_before.cfg`; since then the config says 1280x960). The same EXE from before this
   change made 201 to 249 in the menu at 640x480 and 37 to 40 at 1280x960: nothing had got
@@ -418,6 +417,25 @@ Also learned:
   briefing, snow, hall, counter and Escape menu only what moves differs.
 - Tests in `d3d.rs` draw with a GL context of their own on a hidden window (Windows; they
   say so and pass where there is no OpenGL 3.3).
+
+### A Lock no longer blurs the picture (2026-12-29)
+
+- Reported: while the weapon choice is open (Shift, `NextWeapon`), the rest of the picture is
+  coarse. Cause: the white frame around the chosen weapon is a FillRect (0x40e800), which locks
+  all of the screen. Since the game runs at 480 rows in a larger window, a Lock shrank the
+  picture to the game's pixels and loaded it enlarged again. The menus had it too, in every
+  picture (FillRect for what lies beside them).
+- Now, in the kit: after a Lock only the pixels the game changed go into the drawn picture
+  (`d3d::lock_picture`, `unlock`), and a fill of a part is always done by GL there. This also
+  covers the engine's other three functions that lock the screen: DrawSurfaceSolidColor,
+  DrawSurfaceMasked and 0x40cde0 (texts). Those were not seen locking the screen in play.
+- In the port: `fill_rect` (`src/hooks.rs`) fills by the GPU, with the engine's own conversion of
+  the colour. Without it the menu fell from about 240 to 150 pictures a second, by reading back
+  and comparing.
+- Checked (`target/aa/`: go.py; never commit) at 1280x720, 1920x1080 with MSAA and 2560x1440:
+  weapon choice, main menu, player status; `--readback-log` shows no Lock in the menu or in play,
+  the frame and the menu's sides have the same place and colour as by the engine. Tests:
+  `an_enlarged_picture_stays_fine` (with MSAA too). Not looked at: 21:9, Linux.
 
 ### Game speed at every frame rate (2026-12-27)
 
@@ -688,7 +706,8 @@ Also learned:
 - Direct3D in `d3d.rs` shares state across threads for the active device, restores defaults
   on creation and snapshots each draw independently of the thread's GL context.
 - Fewer read-backs and loads of a Direct3D target, `--readback-log`, and the GL tests
-  ("Reading the picture back").
+  ("Reading the picture back"). A Lock in a larger window keeps the picture fine
+  (`d3d::lock_picture`).
 - Local time and the time zone (`TimeZone` in `kernel32.rs`, windows-sys feature
   Win32_System_Time).
 - GL: a guest thread that ends deletes what it drew with and hands its context on; its stack goes

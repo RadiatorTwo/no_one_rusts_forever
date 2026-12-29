@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use recomp::rt::{call_original, Cpu, Hook, EAX, ECX, ESP};
 use recomp::ver::Us;
-use win32::platform::{arg, guest_call, mem};
+use win32::platform::{alloc, arg, d3d, free, guest_call, mem};
 
 use crate::wide::{PLAYER_CAMERA, SHELL};
 
@@ -27,6 +27,7 @@ pub fn all() -> Vec<(u32, Hook)> {
         (UPDATE_CLIENT_WORLD, update_client_world),
         (UPDATE_MODEL, update_model),
         (OPEN_FILM, open_film),
+        (FILL_RECT, fill_rect),
     ];
     let all = table.iter().chain(&crate::wide::HOOKS);
     all.map(|&(a, h)| (a.at(), h)).collect()
@@ -246,6 +247,60 @@ fn open_film(c: &mut Cpu) {
     }
 }
 
+/// lithtech.exe: ILTClient::FillRect. cdecl, three arguments: a surface, the rectangle (0: all of
+/// the surface) and the colour. Answers 0 when all is well.
+const FILL_RECT: Us = Us(0x40_e800);
+/// The surface that stands for the screen; in a surface: its width and height
+const SCREEN: Us = Us(0x4a_e0a0);
+const SURFACE_WIDTH: u32 = 0x10;
+const SURFACE_HEIGHT: u32 = 0x14;
+/// lithtech.exe: a colour as a pixel. thiscall, the converter in ecx, three arguments: the
+/// pixels' format, the colour, where the pixel goes. Answers 0 when all is well.
+const TO_PIXEL: Us = Us(0x45_d540);
+const SCREEN_FORMAT: Us = Us(0x4a_e1d8);
+/// Pointer to the client; the converter lies in it
+const CLIENT_OBJECT: Us = Us(0x4a_e260);
+const CONVERTER: u32 = 0x1600;
+
+/// The frame around the chosen weapon and what lies beside the menus are filled by the GPU. The
+/// engine locks all of the screen for each rectangle: the whole picture would be read back.
+fn fill_rect(c: &mut Cpu) {
+    let (surface, rect, color) = (arg(c, 0), arg(c, 1), arg(c, 2));
+    if surface == SCREEN.at() && fill_screen(c, rect, color) {
+        c.r[EAX] = 0;
+        // the return address
+        c.r[ESP] += 4;
+    } else {
+        call_original(c, FILL_RECT.at());
+    }
+}
+
+/// False: nothing is done.
+fn fill_screen(c: &mut Cpu, rect: u32, color: u32) -> bool {
+    let m = mem();
+    let side = |a| m.rd32(SCREEN.at() + a) as i32;
+    let all = [0, 0, side(SURFACE_WIDTH), side(SURFACE_HEIGHT)];
+    let part = match rect {
+        0 => Some(all),
+        a => clipped(std::array::from_fn(|k| m.rd32(a + 4 * k as u32) as i32), all),
+    };
+    let Some(part) = part else { return false };
+    let registers = c.r;
+    let pixel = alloc(4);
+    c.r[ECX] = m.rd32(CLIENT_OBJECT.at()) + CONVERTER;
+    let error = guest_call(c, TO_PIXEL.at(), &[SCREEN_FORMAT.at(), color, pixel]);
+    let value = m.rd32(pixel);
+    free(pixel);
+    c.r = registers;
+    error == 0 && d3d::fill_drawn(part, value)
+}
+
+/// The part of a rectangle (left, top, right, bottom) inside another; None: nothing is.
+fn clipped(r: [i32; 4], all: [i32; 4]) -> Option<[i32; 4]> {
+    let r = [r[0].max(all[0]), r[1].max(all[1]), r[2].min(all[2]), r[3].min(all[3])];
+    (r[0] < r[2] && r[1] < r[3]).then_some(r)
+}
+
 /// lithtech.exe: the server's frame (cutscene cameras, characters, physics, animations).
 /// thiscall, the server in ecx, two arguments: flags and the client's time in seconds.
 /// Answers 1 when all is well.
@@ -359,6 +414,15 @@ fn whole_ms(now: f32, frame: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rectangle_is_cut_at_the_screen() {
+        let all = [0, 0, 854, 480];
+        assert_eq!(clipped([390, 396, 446, 398], all), Some([390, 396, 446, 398]));
+        assert_eq!(clipped([-5, 400, 900, 500], all), Some([0, 400, 854, 480]));
+        assert_eq!(clipped([854, 0, 900, 480], all), None);
+        assert_eq!(clipped([10, 10, 10, 20], all), None);
+    }
 
     /// The engine's clock at a picture: whole milliseconds, in f32 seconds.
     fn clock(start_ms: u64, fps: f64, n: u64) -> f32 {
