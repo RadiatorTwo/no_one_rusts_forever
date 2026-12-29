@@ -3339,6 +3339,13 @@ fn get_current_thread(_: &mut Cpu) -> u32 {
 fn first_arg(c: &mut Cpu) -> u32 {
     arg(c, 0)
 }
+/// A game DLL ends with its last FreeLibrary; the system's stay.
+fn free_library(c: &mut Cpu) -> u32 {
+    if let Some(m) = module::module_at(arg(c, 0)) {
+        module::detach(c, m);
+    }
+    1
+}
 /// The DLLs the game loads itself: glide2x.dll is ours (`glide.rs`).
 fn load_library(c: &mut Cpu) -> u32 {
     if arg(c, 0) == 0 {
@@ -3354,7 +3361,7 @@ fn load_library(c: &mut Cpu) -> u32 {
     if name.eq_ignore_ascii_case("sgl.dll") {
         return super::sgl::MODULE;
     }
-    // a game DLL: its DllMain runs now if it has not yet
+    // a game DLL: its DllMain runs now if it is not loaded yet
     if let Some(m) = module::module(&name) {
         module::attach(c, m);
         return m.base;
@@ -3484,7 +3491,7 @@ pub const IMPORTS: &[Import] = &[
     ("SetHandleCount", 1, first_arg),
     ("SetStdHandle", 2, ret1),
     ("LoadLibraryA", 1, load_library),
-    ("FreeLibrary", 1, ret1),
+    ("FreeLibrary", 1, free_library),
     ("GetProcAddress", 2, get_proc_address),
     ("GetLogicalDrives", 0, get_logical_drives),
     ("GetDriveTypeA", 1, get_drive_type),

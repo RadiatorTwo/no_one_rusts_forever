@@ -1,6 +1,6 @@
 # DirectMusic in LithTech
 
-This is the contract for the COM and mixer work in part 2. Unmarked game facts come from static analysis or the player's US disc. **[W]** means observed in current Windows DLLs, which may differ from DirectX 7. **[H]** identifies hypotheses or implementation choices awaiting comparison. The Rust sequencer is in `crates/win32/src/dmusic`. The game calls it through the COM objects in `crates/win32/src/platform/dmusic.rs`. What was checked in the game is in PLAN.md, state section.
+This describes how the game uses DirectMusic and how the port plays it. Unmarked game facts come from static analysis or the player's US disc. **[W]** means observed in current Windows DLLs, which may differ from DirectX 7. **[H]** identifies hypotheses or implementation choices awaiting comparison. The Rust sequencer is in `crates/win32/src/dmusic`. The game calls it through the COM objects in `crates/win32/src/platform/dmusic.rs`. What was checked in the game is in PLAN.md, "Worked through", item 2.
 
 ## Game side
 
@@ -28,12 +28,12 @@ Use `GUID_NOTIFICATION_SEGMENT` (D2AC2899-B39B-11D1-8704-00600893B1BD). START is
 
 The menu starts Silence immediately, stops all with 0x4000 and plays MedIntro with 0x4000. Each ALMOSTEND then queues one entry. The repeating order is Med1, Med2, Med1, Med2, Med3, Med4, Med5, Med6, Med7, Med1, Med2, Med1, Med2toEnd, Med7.
 
-## Rust interface for part 2
+## Rust interface
 
 1. Parse bytes with `Segment::parse`, `Style::parse`, `Band::parse` or `Bank::parse` (DLS). Supply a `Loader` for external style and collection references. It receives the optional filename and GUID. Cache those objects on the loader side. Pattern part GUIDs are local to the style.
 2. Keep a seeded `Choices` stream. Call `Segment::prepare` or `style.motif(name)` followed by `Pattern::prepare` for each new take, passing the stable segment ID. Reusing an existing `Arc<Score>` reuses its choices. Preparation resolves dependencies and expands timed events, including pattern repetitions, outside the audio callback. `Band::download` resolves a band. Use the resulting handle with `Performance::download` for direct application or `Download::segment` for a timed change, and retain it for `unload`.
 3. Give the audio thread ownership of a `Performance::new(output_rate, voices)`. It is Send. Submit short commands with prepared scores from game threads and return the instance ID from `play`. Keep the corresponding COM state alive through notification delivery. Use `Which` to select all, a segment ID or an instance ID for `stop` and `is_playing`. A queued start becomes playing at its boundary.
-4. `mix` adds stereo floats to the destination and advances only by the supplied frames. It has no internal lock, parser or loader. Drain `notification()` into the COM queue and signal the event. Keep COM calls and loader I/O outside the mix callback. Thread handoff and event handles belong to part 2. Keep a cache reference to shared assets to avoid final deallocation on the audio thread. The mixer can still allocate for new channels, voices and messages.
+4. `mix` adds stereo floats to the destination and advances only by the supplied frames. It has no internal lock, parser or loader. Drain `notification()` into the COM queue and signal the event. Keep COM calls and loader I/O outside the mix callback. Thread handoff and event handles belong to `platform/dmusic.rs`. Keep a cache reference to shared assets to avoid final deallocation on the audio thread. The mixer can still allocate for new channels, voices and messages.
 
 ## Timing, notes and compatibility
 

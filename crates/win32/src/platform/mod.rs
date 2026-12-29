@@ -1549,6 +1549,7 @@ pub fn run_game(img: &Image, dlls: &[Image], game_dir: PathBuf) -> u32 {
         bind_imports(d, &mut missing);
     }
     bind_imports(img, &mut missing);
+    module::remember_data();
     missing.sort();
     missing.dedup();
     if !missing.is_empty() {

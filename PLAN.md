@@ -12,7 +12,7 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
 
 ## 2. Window and menu
 
-- [x] the game opens its window (it then stops at DirectDrawCreateEx: Direct3D 7 is next)
+- [x] the game opens its window (Direct3D 7: "Direct3D 7 and the menus")
 - [x] the main menu shows (`--shot`)
 - [x] the menu answers to the mouse (`--input`: Single player, New Game, Easy leads to "Select mission"); keys not tried yet
 
@@ -35,7 +35,8 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
 ## 4. Port
 
 - [ ] setup from the CD or a CD image (`required`, `video_marker`)
-- [ ] high resolution, widescreen, settings
+- [x] high resolution, widescreen, settings ("Widescreen and high resolution"; fullscreen not
+  looked at yet)
 - [ ] launcher in the game's look (`launcher/src/look.rs`)
 - [ ] gamepad
 - [ ] release (tag `v*`)
@@ -60,15 +61,15 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
   and never touches NOLF.exe.
 - The game's own code is not on the CD as files: lithtech.exe loads cshell.dll, cres.dll,
   cresl.dll (client), object.lto, sres.dll (server) out of the .REZ (it copies them to the
-  temp folder: GetTempPathA, GetTempFileNameA, LoadLibraryA). They have to be taken out of
-  NOLF.REZ at setup and compiled with the EXE (`Game::dlls`).
+  temp folder: GetTempPathA, GetTempFileNameA, LoadLibraryA). They are taken out of
+  NOLF2.REZ at setup (`rez_dlls`) and compiled with the EXE (`Game::dlls`).
 - All of lithtech.exe (3921 functions found), d3d.ren (1168) and server.dll (2772) have
   .reloc, and `rtools missing` / `rtools simd` list no instruction the lifter lacks.
-- What the kit lacks for this game: DirectDraw 7 / Direct3D 7 (d3d.ren: DirectDrawCreateEx;
-  rustschweine has a `d3d.rs` for 7), DirectMusic (nowhere yet), Bink (binkw32.dll can be
-  compiled along like Smacker; only the three logos need it), DLLs loaded while the game runs
-  (LoadLibraryA / GetProcAddress answer "not available" for anything not compiled in), winsock
-  (19 imports, multiplayer). Miles (88 imports, 3D providers and filters) is partly there.
+- What the kit lacked for this game. Made here since: DirectDraw 7 / Direct3D 7 (`d3d.rs`,
+  `ddraw.rs`), DirectMusic (`dmusic.rs`), Bink (binkw32.dll compiled along). Still so: DLLs loaded
+  while the game runs (LoadLibraryA / GetProcAddress answer "not available" for anything not
+  compiled in), winsock (19 imports, multiplayer), parts of Miles (88 imports, 3D providers and
+  filters).
 
 ### Until the window (2026-12-26)
 
@@ -134,7 +135,7 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
   (no spacing kept). `--trace-api=Window,Cursor` logs only imports with these parts in their
   name (all of them slowed the game too much to reach the menu).
 - Open: winsock #4 #6 #18 #21 #151.
-  DirectMusic: see "Go on here" and the state section below.
+  DirectMusic: see item 2 of "Worked through" and `docs/DIRECTMUSIC.md`.
 
 ### The first mission (2026-12-26)
 
@@ -178,17 +179,11 @@ rate"). Checked by QA before: fog, ammunition counter, direct DXT textures and s
 bd3c339), the first shot's flash, local time, saving, the pictures without read-backs. Open, in
 this order:
 
-1. The final frame rate on a quiet computer is not measured.
-2. **VSync and Max FPS** in the F10 menu do nothing: implement `Game::before_flip` in
-   `src/lib.rs` with `frame_limit::pace`. Only the thread that shows the game's pictures may
-   wait, loading and films must not get slower, and measurements need a way to run unlimited.
-3. **Widescreen and high resolution**, not begun; the way is tried in a probe
-   (`target/re_resolution`): the game at height 480 and a width by the window (854 for 16:9, 1138
-   for 21:9; `+screenwidth`/`+screenheight`), drawn by the kit at the window's size, and a hook on
-   the field of view (lithtech.exe 0x411510: 90x78 becomes 106.30x78). The game's own 1920x1080
-   and more run, but stretched and with tiny 2D. To do: black sides beside the scope mask, mouse
-   in the menus, a setting. The dark wedge at the left edge of the hall is the turning UNITY
-   emblem, no fault. The probe's "freezes" were its own time limit (45 runs, none froze).
+1. The final frame rate on a quiet computer is not measured (with `--vsync=0 --max-fps=0`: the
+   pictures are paced now).
+2. VSync and Max FPS: done on 2026-12-29 ("VSync and Max FPS"). Open: fullscreen.
+3. Widescreen and high resolution: done on 2026-12-29 ("Widescreen and high resolution"). Open:
+   fullscreen. The dark wedge at the left edge of the hall is the turning UNITY emblem, no fault.
 4. **The bullet tracer's hard edge** is the original's: cshell.dll 0x100b9313 sets a flag that
    aligns the ribbon to the camera's up axis. Clearing it and fading the start colour removes
    the edge (`target/re_resolution/tracer_before_after.png`). Not built in.
@@ -261,8 +256,8 @@ lost; a new EXE compiles 15 to 30 s first, which a time limit must allow for.
    Done (2026-12-27):
    - All findings of the comparison with real DirectMusic (`docs/DIRECTMUSIC.md`, section
      "Compared with real DirectMusic") are corrected, each with a synthetic test. All 46,544
-     notes without random ranges matched after the sequencer's part (not run again after the
-     changes to stopping and queueing). The densest second costs about 12 ms CPU instead of 100.
+     notes without random ranges match, also after the changes to stopping and queueing (run
+     again on 2026-12-28). The densest second costs about 12 ms CPU instead of 100.
    - A DLS loop longer than its wave was refused by our loader. Windows' synthesizer plays it
      (measured, `target/dmusic_play/probe/loop.cpp`), now ours does too.
    - Unknown, null and released objects answer an HRESULT. The tables are never indexed with a
@@ -364,10 +359,8 @@ lost; a new EXE compiles 15 to 30 s first, which a time limit must allow for.
    sheet.py). Before, shot 1 has none; now it has. Shots 2 and 3 have it in both, with the
    same centre and radius. Checked with the revolver only.
 
-   **Open:** the bullet's tracer has a hard vertical edge near the gun (third row of
-   `target/re_play/flashA.png`). Not judged: it needs the vertices of its draw call.
-
-6. After that: the rest of saving and loading, high resolution (sections 3 and 4).
+   The bullet's tracer has a hard vertical edge near the gun (third row of
+   `target/re_play/flashA.png`): the original's, see item 4 of "What is next".
 
 Also learned:
 
@@ -510,8 +503,60 @@ Also learned:
   only one spare GL context. Several threads that begin to draw while the window's thread waits for
   them without pumping messages could wait forever. Not seen in this game.
 - Open: walking is 4 to 5 % faster at 40 than at 180 pictures a second, before and after alike
-  (the client's own movement steps). `VSync` and `MaxFps` do nothing in this game: nobody calls
-  `frame_limit::pace`. The speed does not need them; against tearing they would be wanted.
+  (the client's own movement steps).
+
+### Widescreen and high resolution (2026-12-29)
+
+- The game runs at 480 rows and as many columns as the window's shape gives (`src/wide.rs`:
+  640 at 4:3, 854 at 16:9, 1146 at 3440x1440, 1920 at most), so menus, texts and the displays keep
+  their size; the kit draws that at the window's resolution. The displays lie at the edges, the
+  menus and the loading screen in the middle, beside them the game's own menu colour.
+- The view keeps its height and gets wider (90 to 106 degrees at 16:9, 121.6 at 21:9), zoom and
+  cutscenes too: the camera's field of view is widened for the time of one drawing (0x411510). The
+  menus' camera (their figures) keeps its width instead and gets lower: the figures lie farther out
+  the more columns there are.
+- Masks: the scope stays round (its slight oval is the original's), black beside it; diving mask,
+  space visor and noise are widened with the view.
+- Another shape of the window, or Widescreen on and off, is taken 0.3 s later in the running game:
+  the renderer starts anew as after the game's own display menu, then an open menu page is opened
+  again (it places its lines only then). Not while a film plays or a level loads: after it.
+- **The renderer has to be loaded anew.** d3d.ren frees its vertex buffer at the end but keeps the
+  size, and drew no walls when started again. Windows gives a DLL fresh data with every load; so
+  does the kit now (`module::detach`: DllMain's end, then the data as in the file).
+- The game's own display menu is given only the size that fits (`Game::display_modes`) and then
+  has no line for the resolution; leaving it changes nothing (0x1000e6d0).
+- Resolution, Fullscreen, Widescreen and Anti-aliasing are in the F10 menu and the launcher.
+- Checked with screenshots (`target/wide/`: go.py, runs.txt; never commit) at 1280x960, 1280x720
+  and 1720x720: menus, briefing, loading, first cutscene, play, scope, the masks (put up by hand,
+  not met in play), the mouse in the menus, changes of the window in menu and play.
+- Unlimited, saved game in the hall: 262 pictures a second at 640x480, 249 at 2560x1440 (one run
+  each).
+- **Open:** fullscreen and Alt+Enter were not looked at (test runs stay in the background).
+
+### VSync and Max FPS (2026-12-29)
+
+- `Game::before_flip` (`src/lib.rs`) waits in `frame_limit::pace` at every Flip, the turn handed
+  over, so the other threads run on. Both are in the F10 menu and the launcher (Graphics), taken
+  at once and saved. Defaults: VSync on, Max FPS the display's rate.
+- For one run, not saved: `--vsync=0/1`, `--max-fps=<n>` (any number, 0 unlimited). **Measure
+  with `--vsync=0 --max-fps=0`**, else the display's rate is the limit. `--picture-log=file` now
+  has DirectDraw's pictures too, and the log's "perf:" lines the wait for the pace.
+- Measured (`target/vsync/`: go.py, ana.py, runs.txt; never commit), window of 854x480 on the 240
+  Hz display, saved game in the hall, one run each. Time between two pictures in ms:
+
+  | | hall, fps | median | 1 % and 99 % | loading, s |
+  |---|---|---|---|---|
+  | unlimited | 186 | 4.97 | 2.82, 12.46 | 5.9 |
+  | default (240 Hz) | 176 | 4.46 | 3.03, 12.53 | 5.3 |
+  | VSync, 144 | 142 | 8.30 | 4.16, 9.96 | 5.4 |
+  | VSync, 60 | 60.0 | 16.67 | 16.63, 16.70 | 5.6 |
+  | no VSync, 60 | 60.0 | 16.67 | 16.62, 16.69 | 5.8 |
+
+  The menu at the default: 240 a second, 4.05 to 4.25 ms. The logo films and the start of the menu
+  after them take the same time unlimited, at the default and at 30 (the menu begins to
+  load 51 s after the first picture).
+- **Open:** fullscreen (there the driver keeps a picture ready, `gl::set_queue`) and the 480 Hz
+  display were not tried: test runs stay in the background, and `set_fullscreen` does nothing there.
 
 ### Saving and loading (2026-12-27)
 
@@ -608,5 +653,9 @@ Also learned:
   back to the heap. `--mem-log`. (Glide's and the other renderers' objects of such threads are
   not deleted yet.) Freed stacks change where later blocks lie: try Future Cop's savestate check.
 - Miles: AIL_sample_buffer_info reports long breaks. Other games with Bink were not run with it.
+- FreeLibrary: a game DLL's DllMain at the end and fresh data at the next load (`module.rs`).
+- `Game::display_modes`; `window::open_size`; a frame of almost the window's shape covers it
+  (`fit_as`); Direct3D tells the mouse the game's size (`set_screen` in `d3d::show`); `d3d::black`;
+  screenshots end at the window; script items `size@WxH` and `point@x,y` (window pixels).
 - When done, DirectMusic.
 - Copying these to recomp_kit needs the user's word.

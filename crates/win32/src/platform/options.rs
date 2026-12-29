@@ -323,9 +323,13 @@ pub fn vsync() -> Row {
 pub fn max_fps() -> Row {
     Row::choice(
         "Max FPS",
-        "The most pictures a second. Display: as many as the display shows (Unlimited with VSync too)",
+        "The most pictures a second. With VSync never more than the display shows",
         || {
-            let c = super::frame_limit::CHOICES;
+            let cur = super::frame_limit::max_fps();
+            let mut c = super::frame_limit::CHOICES.to_vec();
+            if !c.contains(&cur) {
+                c.push(cur); // `--max-fps`
+            }
             let text = |n: u32| match n {
                 0 => "Unlimited".to_string(),
                 super::frame_limit::DISPLAY => match super::window::refresh_hz() {
@@ -334,11 +338,14 @@ pub fn max_fps() -> Row {
                 },
                 n => n.to_string(),
             };
-            let cur = super::frame_limit::max_fps();
             let k = c.iter().position(|&n| n == cur).unwrap_or(0);
             (c.iter().map(|&n| text(n)).collect(), k)
         },
-        |k| super::frame_limit::set_max_fps(super::frame_limit::CHOICES[k]),
+        |k| {
+            if let Some(&n) = super::frame_limit::CHOICES.get(k) {
+                super::frame_limit::set_max_fps(n);
+            }
+        },
     )
 }
 

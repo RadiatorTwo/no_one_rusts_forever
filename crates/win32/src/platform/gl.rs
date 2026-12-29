@@ -662,12 +662,13 @@ fn paint(
         gl.color_mask(true, true, true, true);
     }
     let out = shot.then(|| {
-        // the picture's area of the window, top row first
-        let (rx, ry) = (ox.round() as i32, oy.round() as i32);
-        let (rw, rh) = (
-            (fw as f64 * s).round() as i32,
-            (fh as f64 * s).round() as i32,
-        );
+        // the picture's area of the window (not what `fit` cuts off), top row first
+        let span = |o: f64, n: u32, max: u32| {
+            let end = (o + n as f64 * s).round() as i32;
+            let start = (o.round() as i32).max(0);
+            (start, end.min(max as i32) - start)
+        };
+        let ((rx, rw), (ry, rh)) = (span(ox, fw, w), span(oy, fh, h));
         let mut buf = vec![0u8; (rw * rh * 4) as usize];
         unsafe {
             gl.read_pixels(

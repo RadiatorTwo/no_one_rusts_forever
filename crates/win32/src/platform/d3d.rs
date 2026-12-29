@@ -34,6 +34,7 @@ use glow::HasContext;
 use recomp::rt::Cpu;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 
 const OK: u32 = 0;
@@ -2401,6 +2402,25 @@ pub fn fill(surface: u32, r: [i32; 4], color: u32) -> bool {
     .unwrap_or(false)
 }
 
+/// Fill `r` (the game's pixels) of the picture being drawn with black, over what was drawn so
+/// far (what lies beside a view that does not reach the sides).
+pub fn black(r: [i32; 4]) {
+    let target = RENDER.with_borrow(|rd| rd.as_ref().map_or(0, |rd| rd.target));
+    if !ahead(target) {
+        return;
+    }
+    let Some(info) = ddraw::info(target) else {
+        return;
+    };
+    with_gl(|gl| {
+        RENDER.with_borrow_mut(|rd| {
+            if let Some(rd) = rd {
+                rd.fill(gl, &info, r, 0);
+            }
+        })
+    });
+}
+
 /// DirectDraw changed the pixels of `surface` (their stamps before and after): when the
 /// framebuffer held those before, `f` does the same there and it need not load them again.
 /// `f` says whether it could. `whole`: nothing is left of what was there before.
@@ -2540,6 +2560,15 @@ pub fn ahead(surface: u32) -> bool {
         && RENDER.with_borrow(|r| r.as_ref().is_some_and(|r| r.ahead && r.target == surface))
 }
 
+static SCREEN_SET: AtomicBool = AtomicBool::new(false);
+
+/// DirectDraw shows a picture of its own (menus, films): its size is the screen again.
+pub fn shown_2d() {
+    if SCREEN_SET.swap(false, Ordering::Relaxed) {
+        super::window::set_screen(None);
+    }
+}
+
 /// A flip of the render target that was drawn into (`ahead`): show the colour texture in the
 /// window. The target's pixels changed under it (the flip swaps them): it takes their new
 /// stamp and keeps its colour (the pixels get the picture written when DirectDraw touches
@@ -2557,10 +2586,13 @@ pub fn show(stamp: u32) {
             r.stamp = stamp;
             r.shown = true;
             r.parted = false;
-            (r.color, r.phys)
+            (r.color, r.phys, r.size)
         })
     });
-    if let Some((tex, (w, h))) = shown {
+    if let Some((tex, (w, h), size)) = shown {
+        // the mouse is told in the game's pixels, not the picture's
+        SCREEN_SET.store(true, Ordering::Relaxed);
+        super::window::set_screen(Some(size));
         super::window::show_texture(tex, w, h, 1.0);
     }
 }

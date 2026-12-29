@@ -1,6 +1,6 @@
 # The Operative: No One Lives Forever in Rust
 
-The Operative: No One Lives Forever (YEAR) recompiled to native code: your own copy of the game's EXE is translated to
+The Operative: No One Lives Forever (2000) recompiled to native code: your own copy of the game's EXE is translated to
 the machine code of your computer when the program starts, and Windows and DirectX are
 replaced by Rust code (OpenGL, winit, cpal, gilrs). Runs on 64-bit Windows and Linux.
 

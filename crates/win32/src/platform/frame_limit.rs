@@ -5,7 +5,8 @@
 //! (`tween::LogicClock`, GUIDE.md 8b).
 //!
 //! Saved in the game's key: `VSync` (on by default), `MaxFps` (pictures a second, 0 unlimited,
-//! `DISPLAY` the display's refresh rate, the default).
+//! `DISPLAY` the display's refresh rate, the default). For one run, not saved: `--vsync=0/1`,
+//! `--max-fps=<n>` (any number, 0 unlimited; measurements: `--vsync=0 --max-fps=0`).
 
 use super::advapi32;
 use super::setting::Setting;
@@ -41,12 +42,19 @@ pub fn max_fps() -> u32 {
     if v != u32::MAX {
         return v;
     }
-    let v = advapi32::value("", "MaxFps")
-        .and_then(|(_, d)| Some(u32::from_le_bytes(d.get(..4)?.try_into().ok()?)))
-        .filter(|v| CHOICES.contains(v))
-        .unwrap_or(DISPLAY);
+    let saved = advapi32::value("", "MaxFps")
+        .and_then(|(_, d)| Some(u32::from_le_bytes(d.get(..4)?.try_into().ok()?)));
+    let v = limit_from(recomp::config::env("MAX_FPS").as_deref(), saved);
     MAX_FPS.store(v, Ordering::Relaxed);
     v
+}
+
+/// The limit of the command line, else the saved one if it is one of the menu's.
+fn limit_from(switch: Option<&str>, saved: Option<u32>) -> u32 {
+    switch
+        .and_then(|v| v.parse().ok())
+        .or(saved.filter(|v| CHOICES.contains(v)))
+        .unwrap_or(DISPLAY)
 }
 
 pub fn set_max_fps(v: u32) {
@@ -148,6 +156,18 @@ pub fn pace_locked(pacer: &Pacer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_switch_goes_before_the_saved_limit() {
+        assert_eq!(limit_from(None, Some(144)), 144);
+        assert_eq!(limit_from(None, None), DISPLAY);
+        // not one of the menu's: the default
+        assert_eq!(limit_from(None, Some(7)), DISPLAY);
+        // --max-fps=0: unlimited; any number for a measurement
+        assert_eq!(limit_from(Some("0"), Some(144)), 0);
+        assert_eq!(limit_from(Some("40"), Some(144)), 40);
+        assert_eq!(limit_from(Some("fast"), Some(144)), 144);
+    }
 
     #[test]
     fn displays_near_the_logic() {

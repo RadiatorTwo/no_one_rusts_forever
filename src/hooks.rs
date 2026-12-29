@@ -22,7 +22,8 @@ pub fn all() -> Vec<(u32, Hook)> {
         (UPDATE_MODEL, update_model),
         (OPEN_FILM, open_film),
     ];
-    table.iter().map(|&(a, h)| (a.at(), h)).collect()
+    let all = table.iter().chain(&crate::wide::HOOKS);
+    all.map(|&(a, h)| (a.at(), h)).collect()
 }
 
 // Example: the game's frame wait, where debug commands and savestates can run.

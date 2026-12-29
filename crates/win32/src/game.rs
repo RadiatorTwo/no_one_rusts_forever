@@ -218,6 +218,12 @@ pub trait Game: Sync {
         false
     }
 
+    /// The display modes DirectDraw offers, for a port that chooses the game's size itself.
+    /// Default (None): the kit's list.
+    fn display_modes(&self) -> Option<Vec<(u32, u32)>> {
+        None
+    }
+
     /// Offer DXT1, DXT3 and DXT5 to the game's Direct3D texture format callback.
     fn d3d_dxt_textures(&self) -> bool {
         false

@@ -43,6 +43,10 @@ pub enum Input {
     Pad(usize, f32),
     /// scripted only: the game's next start (`input_clock::sync`); later items wait for it
     Sync,
+    /// scripted only: the window's new size
+    Resize(u32, u32),
+    /// scripted only: the mouse at a place in the window (its pixels, as the system tells it)
+    Point(i32, i32),
 }
 
 struct App {
@@ -281,7 +285,7 @@ pub fn pump(wait: Duration) {
             keep_spare(gl);
         }
         h.app.catch_cursor();
-        scripted(&mut h.app.input);
+        scripted(&mut h.app);
         // the game's menu bar (its pause) and the settings menu: the game stands still while
         // one is open, its clock too
         h.app.open_bar();
@@ -299,7 +303,7 @@ pub fn pump(wait: Duration) {
                 let _ = h
                     .event_loop
                     .pump_app_events(Some(Duration::from_millis(16)), &mut h.app);
-                scripted(&mut h.app.input);
+                scripted(&mut h.app);
                 h.app.options_input();
                 held = h.app.options_pad(held);
             }
@@ -423,9 +427,10 @@ fn pad_keys(input: &mut VecDeque<Input>) {
 /// `poke@511fc0=1` (a dword written to guest memory, hex address and value), a cheat by name
 /// (`win`, see `cheats::CHEATS`), `text@Name` (typed characters, `_` a space), `char@0d` (one,
 /// hex), `pad@A*500` (a control of the scripted pad held, `dinput::CONTROLS`), `pad@LX=-1*1000`
-/// (its stick at a value, -1...1, y up). `--input=@file.txt` reads the items from a file (as
+/// (its stick at a value, -1...1, y up), `size@1280x720` (the window's size), `point@x,y` (the
+/// mouse at a place in the window, in its pixels). `--input=@file.txt` reads the items from a file (as
 /// `--record` writes them, `record.rs`); `#` starts a comment to the end of the line.
-fn scripted(input: &mut VecDeque<Input>) {
+fn scripted(app: &mut App) {
     static SCRIPT: Mutex<Option<VecDeque<(u64, Input)>>> = Mutex::new(None);
     let mut s = SCRIPT.lock().unwrap();
     let script = s.get_or_insert_with(|| parse_script(script_text()));
@@ -450,14 +455,24 @@ fn scripted(input: &mut VecDeque<Input>) {
             Input::Poke(a, v) => super::mem().wr32(a, v),
             Input::Cheat(k) => super::cheats::request(k),
             Input::Pad(k, v) => super::dinput::script(k, v),
+            Input::Resize(w, h) => {
+                if let Some(win) = &app.window {
+                    let _ = win.request_inner_size(PhysicalSize::new(w, h));
+                }
+            }
+            Input::Point(x, y) => {
+                app.cursor = PhysicalPosition::new(x as f64, y as f64);
+                let (x, y) = app.frame_pos();
+                app.input.push_back(Input::Move(x, y));
+            }
             Input::Move(x, y) => {
                 // DirectInput's mouse moves by as much
                 static LAST: Mutex<Option<(i32, i32)>> = Mutex::new(None);
                 let (lx, ly) = LAST.lock().unwrap().replace((x, y)).unwrap_or((320, 240));
                 super::dinput::motion(x - lx, y - ly);
-                input.push_back(Input::Move(x, y));
+                app.input.push_back(Input::Move(x, y));
             }
-            i => input.push_back(i),
+            i => app.input.push_back(i),
         }
     }
 }
@@ -563,6 +578,14 @@ fn parse_script(text: &str) -> VecDeque<(u64, Input)> {
             {
                 ev.push((t, Input::Poke(a, v)));
             }
+        } else if let Some((w, h)) = what
+            .strip_prefix("size@")
+            .and_then(|s| s.split_once('x'))
+            .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+        {
+            ev.push((t, Input::Resize(w, h)));
+        } else if let Some((x, y)) = what.strip_prefix("point@").and_then(at) {
+            ev.push((t, Input::Point(x, y)));
         } else if let Some((b, xy)) = what.split_once('@') {
             let (xy, hold) = xy
                 .split_once('*')
@@ -1248,9 +1271,15 @@ pub fn set_video(frame: VideoFrame) {
 /// (Glide): input positions are in its pixels, not the picture's.
 static SCREEN: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
-/// Set while a Glide screen is open (`None` when closed).
+/// Set while a Glide screen is open (`None` when closed), and with each picture of Direct3D.
 pub fn set_screen(size: Option<(u32, u32)>) {
     *SCREEN.lock().unwrap() = size;
+}
+
+/// The size of the window's inside. None before it is there and while it is minimized.
+pub fn open_size() -> Option<(u32, u32)> {
+    let s = *SIZE.lock().unwrap();
+    (s.0 > 0 && s.1 > 0).then_some(s)
 }
 
 /// Size of the last frame shown, or the game's screen (`set_screen`): input positions are in
@@ -1458,7 +1487,9 @@ pub fn overlay_span(w: u32, h: u32) -> (u32, u32) {
     ((w - ow) / 2, ow)
 }
 
-/// Where a frame of w x h lands in a window of ww x wh: offset and scale.
+/// Where a frame of w x h lands in a window of ww x wh: offset and scale. A frame of almost the
+/// window's shape covers it (854x480 is not quite 16:9): the hair too much is cut off, instead
+/// of a line left black.
 pub fn fit(w: u32, h: u32, ww: u32, wh: u32) -> (f64, f64, f64) {
     let whole = super::display::scaling() == super::display::Scaling::Whole;
     fit_as(w, h, ww, wh, whole)
@@ -1466,10 +1497,13 @@ pub fn fit(w: u32, h: u32, ww: u32, wh: u32) -> (f64, f64, f64) {
 
 /// `fit`, with whole factors only (`display::Scaling::Whole`) or any.
 fn fit_as(w: u32, h: u32, ww: u32, wh: u32, whole: bool) -> (f64, f64, f64) {
-    let mut s = (ww as f64 / w as f64).min(wh as f64 / h as f64);
+    let (sx, sy) = (ww as f64 / w as f64, wh as f64 / h as f64);
+    let (mut s, cover) = (sx.min(sy), sx.max(sy));
     let whole = whole && s > 1.0;
     if whole {
         s = s.floor();
+    } else if cover < s * 1.002 {
+        s = cover;
     }
     let (x, y) = (
         (ww as f64 - w as f64 * s) / 2.0,
@@ -1934,18 +1968,26 @@ impl App {
             .gl
             .as_ref()
             .map_or((640, 480), |g| (g.shown.1, g.shown.2));
-        let (ox, oy, s) = fit(w, h, size.width.max(1), size.height.max(1));
-        let x = (self.cursor.x - ox) / s;
-        let y = (self.cursor.y - oy) / s;
-        // a picture rendered at the window's resolution: the game's screen is in its middle,
-        // as tall as the picture; a wider picture (widescreen) reaches beyond its columns
-        let (sw, sh) = SCREEN.lock().unwrap().unwrap_or((w, h));
-        let k = sh as f64 / h as f64;
-        let side = (w as f64 * k - sw as f64) / 2.0;
-        let x = (x * k - side).clamp(-side.max(0.0), sw as f64 + side.max(0.0) - 1.0);
-        let y = (y * k).clamp(0.0, sh as f64 - 1.0);
-        (x as i32, y as i32)
+        let place = fit(w, h, size.width.max(1), size.height.max(1));
+        let screen = SCREEN.lock().unwrap().unwrap_or((w, h));
+        point_in_screen((self.cursor.x, self.cursor.y), place, (w, h), screen)
     }
+}
+
+/// The pixel of the game's `screen` under a point of the window, which shows a picture of w x h
+/// at `place` (`fit`). A picture rendered at the window's resolution: the game's screen is in
+/// its middle, as tall as the picture; a wider picture (widescreen) reaches beyond its columns.
+fn point_in_screen(
+    (px, py): (f64, f64),
+    (ox, oy, s): (f64, f64, f64),
+    (w, h): (u32, u32),
+    (sw, sh): (u32, u32),
+) -> (i32, i32) {
+    let k = sh as f64 / h as f64;
+    let side = (w as f64 * k - sw as f64) / 2.0;
+    let x = ((px - ox) / s * k - side).clamp(-side.max(0.0), sw as f64 + side.max(0.0) - 1.0);
+    let y = ((py - oy) / s * k).clamp(0.0, sh as f64 - 1.0);
+    (x as i32, y as i32)
 }
 
 impl ApplicationHandler for App {
@@ -2214,7 +2256,7 @@ fn background_placement(
 
 #[cfg(test)]
 mod tests {
-    use super::fit_as;
+    use super::{fit_as, point_in_screen};
 
     #[test]
     fn background_uses_the_other_displays_origin_and_scale() {
@@ -2301,5 +2343,28 @@ mod tests {
         // a window smaller than the frame has no whole factor: as without
         assert_eq!(fit_as(640, 480, 320, 240, true), (0.0, 0.0, 0.5));
         assert_eq!(fit_as(640, 480, 1280, 960, true), fit_as(640, 480, 1280, 960, false));
+        // almost the window's shape: no line stays open
+        assert_eq!(fit_as(854, 480, 2560, 1440, false), (-1.0, 0.0, 3.0));
+        assert_eq!(fit_as(2562, 1440, 2560, 1440, false), (-1.0, 0.0, 1.0));
+        // 16:10 in 16:9 has its sides
+        assert_eq!(fit_as(768, 480, 1920, 1080, false).1, 0.0);
+        assert!(fit_as(768, 480, 1920, 1080, false).0 > 90.0);
+    }
+
+    #[test]
+    fn the_mouse_points_at_the_games_pixels() {
+        // Direct3D's picture is as large as the window, the game's screen 854x480
+        let at = |p| point_in_screen(p, fit_as(2562, 1440, 2560, 1440, false), (2562, 1440), (854, 480));
+        assert_eq!(at((0.0, 0.0)), (0, 0));
+        assert_eq!(at((1280.0, 720.0)), (427, 240));
+        assert_eq!(at((2559.0, 1439.0)), (853, 479));
+        // a 2D picture of the game's own size, with bars at the sides
+        let at = |p| point_in_screen(p, fit_as(640, 480, 1920, 1080, false), (640, 480), (640, 480));
+        assert_eq!(at((960.0, 540.0)), (320, 240));
+        assert_eq!(at((0.0, 540.0)), (0, 240));
+        // Glide's wide picture: columns beside the game's 640
+        let at = |p| point_in_screen(p, (0.0, 0.0, 1.0), (1920, 1080), (640, 480));
+        assert_eq!(at((960.0, 540.0)), (320, 240));
+        assert_eq!(at((0.0, 0.0)).0, -106);
     }
 }

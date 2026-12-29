@@ -378,6 +378,8 @@ fn poll(wait: Duration) {
             | Input::Poke(..)
             | Input::Cheat(_)
             | Input::Pad(..)
+            | Input::Resize(..)
+            | Input::Point(..)
             | Input::Sync => {}
         }
     }

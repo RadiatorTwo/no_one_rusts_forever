@@ -2,6 +2,7 @@
 //! plain Windows. The program (main.rs) runs it; the launcher (launcher/) shows its settings.
 
 pub mod hooks;
+mod wide;
 
 use recomp::smc::SmcSpec;
 use recomp::ver::Version;
@@ -264,6 +265,10 @@ impl Game for MyGame {
         true
     }
 
+    fn display_modes(&self) -> Option<Vec<(u32, u32)>> {
+        Some(wide::modes())
+    }
+
     fn d3d_dxt_textures(&self) -> bool {
         true
     }
@@ -276,8 +281,26 @@ impl Game for MyGame {
         use win32::platform::options;
         vec![options::Page {
             title: "Graphics",
-            rows: vec![options::smooth_dxt1()],
+            rows: vec![
+                options::window_size(),
+                options::fullscreen(),
+                options::widescreen(),
+                options::anti_aliasing(),
+                options::vsync(),
+                options::max_fps(),
+                options::smooth_dxt1(),
+            ],
         }]
+    }
+
+    /// Each picture waits for its turn (VSync, Max FPS). The client takes its time step from
+    /// the clock and the server's steps are kept by `hooks`, so any rate will do. The turn is
+    /// handed over meanwhile: while the loading screen waits, the level loads on.
+    fn before_flip(&self) {
+        use win32::platform::{frame_limit, tween::Pacer, without_turn};
+        static PACER: Pacer = Pacer::new();
+        wide::picture();
+        without_turn(|| frame_limit::pace(&PACER, std::time::Duration::ZERO));
     }
 
     fn dlls(&self) -> &'static [(&'static str, u32)] {

@@ -2,14 +2,15 @@
 //! DLLs a game shipped with): loaded at their bases (moved by their relocations if the game
 //! wants another), compiled with the EXE, their imports bound like the EXE's, their DllMain
 //! run before the EXE starts (each after the DLLs it imports, as Windows does), or when the
-//! game loads one with LoadLibraryA.
+//! game loads one with LoadLibraryA. FreeLibrary: the last one ends it, and loaded again it
+//! starts with fresh data (No One Lives Forever loads its renderer anew for every resolution).
 
-use super::{guest_call, log};
+use super::{guest_call, log, mem};
 use recomp::image::Image;
 use recomp::rt::Cpu;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// A game DLL in guest memory.
 pub struct Module {
@@ -20,10 +21,14 @@ pub struct Module {
     /// (address, name) and (address, ordinal)
     exports: Vec<(u32, String)>,
     ordinals: Vec<(u32, u32)>,
-    /// whether its DllMain has run
-    attached: AtomicBool,
+    /// how often it is loaded (0: its DllMain has not run, or it was freed again)
+    loads: AtomicU32,
     /// the DLLs it imports
     imports: Vec<String>,
+    /// its data sections (address, size)
+    data: Vec<(u32, usize)>,
+    /// what they hold before its DllMain runs, the imports bound (`remember_data`)
+    fresh: OnceLock<Vec<Vec<u8>>>,
 }
 
 impl Module {
@@ -59,7 +64,11 @@ pub fn load(dir: &Path) -> std::io::Result<Vec<Image>> {
             entry: img.entry,
             exports: img.exports(),
             ordinals: img.export_ordinals(),
-            attached: AtomicBool::new(false),
+            loads: AtomicU32::new(0),
+            data: (img.sections.iter().filter(|s| !s.exec))
+                .map(|s| (s.va, s.vsize.max(s.rsize) as usize))
+                .collect(),
+            fresh: OnceLock::new(),
             imports: img
                 .imports()
                 .into_iter()
@@ -113,8 +122,10 @@ fn extracted_modules_match_by_file_name() {
         entry: 0,
         exports: Vec::new(),
         ordinals: Vec::new(),
-        attached: AtomicBool::new(false),
+        loads: AtomicU32::new(0),
         imports: Vec::new(),
+        data: Vec::new(),
+        fresh: OnceLock::new(),
     }];
     for path in [r"C:\WINDOWS\TEMP\CLIENT.DLL", "C:/Temp/client", "client.dll"] {
         assert!(find_module(&modules, path).is_some());
@@ -129,13 +140,22 @@ pub fn module_at(base: u32) -> Option<&'static Module> {
 
 /// Whether a game DLL's DllMain has run (GetModuleHandleA finds only those).
 pub fn attached(m: &Module) -> bool {
-    m.attached.load(Ordering::Relaxed)
+    m.loads.load(Ordering::Relaxed) != 0
 }
 
-/// Run a game DLL's DllMain(hinstDLL, DLL_PROCESS_ATTACH, 0) once, after the DLLs it imports.
-/// False when it failed.
+/// Keep the DLLs' data as it is before any of their code runs. Called once, with all in guest
+/// memory and their imports bound.
+pub fn remember_data() {
+    for m in MODULES.get().into_iter().flatten() {
+        let data = m.data.iter().map(|&(a, n)| mem().slice(a, n).to_vec());
+        let _ = m.fresh.set(data.collect());
+    }
+}
+
+/// Load a game DLL: the first time its DllMain(hinstDLL, DLL_PROCESS_ATTACH, 0) runs, after
+/// the DLLs it imports. False when it failed.
 pub fn attach(c: &mut Cpu, m: &'static Module) -> bool {
-    if m.attached.swap(true, Ordering::Relaxed) {
+    if m.loads.fetch_add(1, Ordering::Relaxed) != 0 {
         return true;
     }
     for d in &m.imports {
@@ -149,6 +169,31 @@ pub fn attach(c: &mut Cpu, m: &'static Module) -> bool {
         log!("{}: its DllMain failed", m.file);
     }
     ok
+}
+
+/// Free a game DLL: with the last load its DllMain(hinstDLL, DLL_PROCESS_DETACH, 0) runs, its
+/// data is as in the file again and the DLLs it imports are freed. False when it is not loaded.
+pub fn detach(c: &mut Cpu, m: &'static Module) -> bool {
+    match m.loads.load(Ordering::Relaxed) {
+        0 => return false,
+        1 => {}
+        n => {
+            m.loads.store(n - 1, Ordering::Relaxed);
+            return true;
+        }
+    }
+    log!("{}: DllMain, freed", m.file);
+    guest_call(c, m.entry, &[m.base, 0, 0]);
+    for (&(a, n), fresh) in m.data.iter().zip(m.fresh.get().into_iter().flatten()) {
+        mem().slice(a, n).copy_from_slice(fresh);
+    }
+    m.loads.store(0, Ordering::Relaxed);
+    for d in &m.imports {
+        if let Some(dep) = module(d) {
+            detach(c, dep);
+        }
+    }
+    true
 }
 
 /// The system DLLs we implement, as GetModuleHandleA and LoadLibraryA give them (a module

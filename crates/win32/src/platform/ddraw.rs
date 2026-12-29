@@ -289,6 +289,7 @@ fn present(d: &DirectDraw) {
             };
         }
     }
+    super::d3d::shown_2d();
     super::window::present(&out, w as u32, h as u32);
 }
 
@@ -804,8 +805,9 @@ const MODES: [(u32, u32); 11] = [
 fn enum_display_modes(c: &mut Cpu, size: u32) -> u32 {
     let (ctx, cb) = (arg(c, 3), arg(c, 4));
     let desc = alloc(size);
+    let modes = crate::game::game().display_modes().unwrap_or_else(|| MODES.to_vec());
     // each at 8 bits (palettes: Motorhead's menu) and 16
-    'modes: for (w, h) in MODES {
+    'modes: for (w, h) in modes {
         for bpp in [8, 16] {
             mode_desc(desc, size, w, h, bpp);
             if guest_call(c, cb, &[desc, ctx]) == 0 {
@@ -1463,7 +1465,9 @@ fn s_flip(c: &mut Cpu) -> u32 {
         sync(this);
         sync(back);
     }
+    let asked = Instant::now();
     crate::game::game().before_flip();
+    let turn = Instant::now();
     let mut d = dd();
     if back == 0 || !d.surfaces.contains_key(&back) {
         return DDERR_INVALIDPARAMS;
@@ -1483,6 +1487,9 @@ fn s_flip(c: &mut Cpu) -> u32 {
     } else {
         present(&d);
     }
+    let handed = turn.elapsed();
+    super::stats::shown(turn - asked, handed);
+    super::picture_log::picture(turn - asked, handed);
     OK
 }
 
