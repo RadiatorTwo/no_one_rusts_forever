@@ -540,6 +540,29 @@ Also learned:
 - Fullscreen works (seen by the player, 2026-12-29). **Open:** Alt+Enter in the running game was
   not reported on.
 
+### Anti-aliasing for leaves and cables (2026-12-29)
+
+- Palms, ferns, cables and awning fringes are cut out of their triangles by the alpha test
+  (alpha > 60h, depth tested and written). The test was one answer for a whole pixel, so
+  multisampling did nothing for them.
+- Now the shader runs at each sample for these draws only (`d3d::Cut::Sampled`: a second program
+  with `sample in`, the texture read from a mipmap finer by the samples). Without
+  GL_ARB_gpu_shader5 the way of Black & White: how much of the pixel is inside is guessed from the
+  alpha and its change, and GL's alpha to coverage picks the samples (`Cut::Covered`; the edges a
+  little dotted). Not for draws without a depth test (2D).
+- Setting "Smooth leaves" (F10 menu and launcher, `SmoothCutouts`, on by default; needs
+  Anti-aliasing). For one run: `--smooth-cutouts=0`; `--cut-coverage` forces the second way.
+- Surfaces with a lightmap (the fringes) are drawn twice, the second time only at equal depth and
+  without the test: it meets the same samples, no seams (seen in screenshots).
+- Checked (`target/aa/`: go.py, world.sh, cmp.py; never commit): the first view of m01s01 at 2x,
+  4x, 8x and the second way at 4x; test `cutouts_are_antialiased`. Turning by a fraction of a
+  pixel a step before the plants in m01s02 (854x480, 4x): a pixel's jumping back and forth 22.3 before,
+  18.4 now, the wall beside them the same. Time between two pictures at 2560x1440 there, three
+  runs each: medians 4.6 to 5.7 ms before and 4.4 to 5.0 now at 4x, 4.4 to 4.9 and 4.6 to 5.6 at
+  8x: no difference beyond the runs' own.
+- `autoexec.cfg` with `"runworld" "Worlds\m01s01"` starts a level directly (the engine removes the
+  line at the end of the run).
+
 ### VSync and Max FPS (2026-12-29)
 
 - `Game::before_flip` (`src/lib.rs`) waits in `frame_limit::pace` at every Flip, the turn handed
@@ -661,6 +684,7 @@ Also learned:
   not deleted yet.) Freed stacks change where later blocks lie: try Future Cop's savestate check.
 - Miles: AIL_sample_buffer_info reports long breaks. Other games with Bink were not run with it.
 - FreeLibrary: a game DLL's DllMain at the end and fresh data at the next load (`module.rs`).
+- Anti-aliasing of what the alpha test cuts out (`d3d::Cut`, `options::smooth_cutouts`).
 - `Game::display_modes`; `window::open_size`; a frame of almost the window's shape covers it
   (`fit_as`); Direct3D tells the mouse the game's size (`set_screen` in `d3d::show`); `d3d::black`;
   screenshots end at the window; script items `size@WxH` and `point@x,y` (window pixels).

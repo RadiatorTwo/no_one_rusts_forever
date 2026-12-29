@@ -24,6 +24,10 @@
 //! target and the view reaches beside the game's columns; the game's visibility can ask how
 //! much wider (`wide`). Its 2D stays in the 4:3 middle.
 //!
+//! Anti-aliasing is multisampling, and what the alpha test cuts out (leaves, cables) is tested
+//! at each sample (`Cut`, the settings' row `options::smooth_cutouts`). `--cut-coverage` takes
+//! the way for a GL that cannot do that, to compare.
+//!
 //! A port that draws parts of its game itself (models on the GPU, effects of its own) does that
 //! in its own copy of this file: the kit keeps to what Direct3D does.
 //!
@@ -1934,11 +1938,11 @@ layout(location = 1) in vec2 t0;
 layout(location = 2) in vec2 t1;
 layout(location = 3) in vec4 dif;
 layout(location = 4) in vec4 spe;
-out vec4 diffuse;
-out vec4 specular;
-out vec2 uv0;
-out vec2 uv1;
-out float eye;
+PER_SAMPLE out vec4 diffuse;
+PER_SAMPLE out vec4 specular;
+PER_SAMPLE out vec2 uv0;
+PER_SAMPLE out vec2 uv1;
+PER_SAMPLE out float eye;
 void main() {
     float w = pos.w != 0.0 ? 1.0 / pos.w : 1.0;
     gl_Position = place(pos.xyz, w);
@@ -1977,15 +1981,19 @@ uniform ivec3 alpha_op1;
 uniform vec4 factor;
 uniform int alpha_func;
 uniform float alpha_ref;
+// `Cut::Covered`: the alpha test by coverage (`coverage`)
+uniform int covered;
+// added to the mipmap level: `Cut::Sampled` reads the texture at every sample, so finer
+uniform float finer;
 uniform int add_specular;
 uniform int fog;
 uniform vec3 fog_color;
 uniform vec3 fog_table;
-in vec4 diffuse;
-in vec4 specular;
-in vec2 uv0;
-in vec2 uv1;
-in float eye;
+PER_SAMPLE in vec4 diffuse;
+PER_SAMPLE in vec4 specular;
+PER_SAMPLE in vec2 uv0;
+PER_SAMPLE in vec2 uv1;
+PER_SAMPLE in float eye;
 out vec4 color;
 
 vec4 arg(int a, vec4 t, vec4 cur) {
@@ -2042,9 +2050,16 @@ bool passes(float a) {
     }
 }
 
+// How much of the pixel is on the inner side of the alpha test's edge (`>` or `>=`), by the
+// distance of the pixel's alpha from the reference and its change from pixel to pixel.
+float coverage(float a, float change) {
+    float least = alpha_ref + (alpha_func == 5 ? 1.0 : 0.0);
+    return clamp((a * 255.0 - least + 0.5) / max(change * 255.0, 1e-3) + 0.5, 0.0, 1.0);
+}
+
 void main() {
     vec4 cur = diffuse;
-    vec4 t0 = textured.x != 0 ? texture(tex0, uv0) : vec4(1.0);
+    vec4 t0 = textured.x != 0 ? texture(tex0, uv0, finer) : vec4(1.0);
     if (keyed.x != 0 && t0.a < 0.5) discard;
     if (color_op0.x != 1) {
         cur = clamp(vec4(op(color_op0, t0, cur).rgb, op(alpha_op0, t0, cur).a), 0.0, 1.0);
@@ -2058,7 +2073,7 @@ void main() {
                     + vec2(dot(d, bump_mat.xz), dot(d, bump_mat.yw));
                 if (bump == 2) lum = clamp(b.b * bump_l.x + bump_l.y, 0.0, 1.0);
             }
-            vec4 t1 = textured.y != 0 ? texture(tex1, st) : vec4(1.0);
+            vec4 t1 = textured.y != 0 ? texture(tex1, st, finer) : vec4(1.0);
             t1.rgb *= lum;
             if (keyed.y != 0 && t1.a < 0.5) discard;
             vec4 a = alpha_op1.x == 1 ? cur : op(alpha_op1, t1, cur);
@@ -2067,7 +2082,13 @@ void main() {
     }
     vec4 c = cur;
     if (add_specular != 0) c.rgb = min(c.rgb + specular.rgb, 1.0);
-    if (!passes(c.a)) discard;
+    // (outside the branches: it looks at the pixels beside this one)
+    float change = fwidth(c.a);
+    if (covered != 0) {
+        // GL turns the alpha into the samples drawn
+        c.a = coverage(c.a, change);
+        if (c.a == 0.0) discard;
+    } else if (!passes(c.a)) discard;
     // fog: 1 vertex, 2 exponential, 3 exponential squared, 4 linear (start, end, density)
     float f = 1.0;
     if (fog == 1) f = specular.a;
@@ -2079,7 +2100,14 @@ void main() {
 }
 "#;
 
-const UNIFORMS: [&str; 21] = [
+/// A `UNIFORMS` uniform's place in a program's `loc` (its index found at compile time).
+macro_rules! loc_of {
+    ($loc:expr, $name:literal) => {
+        $loc[const { index_of(&UNIFORMS, $name) }].as_ref()
+    };
+}
+
+const UNIFORMS: [&str; 23] = [
     "size",
     "tex0",
     "tex1",
@@ -2101,13 +2129,57 @@ const UNIFORMS: [&str; 21] = [
     "bump_uv",
     "bump_mat",
     "bump_l",
+    "covered",
+    "finer",
 ];
 
-/// A `UNIFORMS` uniform's place in a program's `loc` (its index found at compile time).
-macro_rules! loc_of {
-    ($loc:expr, $name:literal) => {
-        $loc[const { index_of(&UNIFORMS, $name) }].as_ref()
-    };
+/// Before `VS` and `FS`: the inputs at the pixel, or at each sample, which makes GL run the
+/// fragment shader once a sample (needs `PER_SAMPLE_EXTENSION`, which every GL 4 driver has).
+const PER_PIXEL: &str = "#define PER_SAMPLE\n";
+const PER_SAMPLE: &str =
+    "#extension GL_ARB_gpu_shader5 : require\n#define PER_SAMPLE sample\n";
+const PER_SAMPLE_EXTENSION: &str = "GL_ARB_gpu_shader5";
+
+/// `--smooth-cutouts=0` over it for one run.
+pub static SMOOTH_CUTOUTS: super::setting::Setting =
+    super::setting::Setting::new("SmoothCutouts", "SMOOTH_CUTOUTS", true);
+
+/// How the alpha test cuts leaves, cables and fences out of their triangles. Multisampling
+/// alone does nothing for them: the test is one answer for all samples of a pixel.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cut {
+    /// as Direct3D does it: whole pixels
+    Hard,
+    /// texture and test at each sample (`Render::sampled`)
+    Sampled,
+    /// where GL cannot do that: as many samples as the edge leaves of the pixel, guessed from
+    /// the alpha there (`coverage` in `FS`)
+    Covered,
+}
+
+/// `VS` and `FS` compiled, and the values of their uniforms.
+struct Program {
+    prog: glow::Program,
+    loc: Vec<Option<glow::UniformLocation>>,
+    sent: Option<Fs>,
+}
+
+impl Program {
+    /// `kind`: `PER_PIXEL` or `PER_SAMPLE`.
+    fn new(gl: &glow::Context, kind: &str) -> Program {
+        let prog = super::gl::compile(gl, &format!("{kind}{PLACE}{VS}"), &format!("{kind}{FS}"));
+        let loc = UNIFORMS
+            .iter()
+            .map(|n| unsafe { gl.get_uniform_location(prog, n) })
+            .collect::<Vec<_>>();
+        unsafe {
+            gl.use_program(Some(prog));
+            gl.uniform_1_i32(loc_of!(loc, "tex0"), 0);
+            gl.uniform_1_i32(loc_of!(loc, "tex1"), 1);
+            gl.uniform_1_i32(loc_of!(loc, "tex2"), 2);
+        }
+        Program { prog, loc, sent: None }
+    }
 }
 
 /// The values of the fragment and vertex shaders' uniforms.
@@ -2129,6 +2201,8 @@ struct Fs {
     fog: i32,
     fog_color: [f32; 3],
     fog_table: [f32; 3],
+    covered: i32,
+    finer: f32,
 }
 
 /// A texture stage's GL texture and how it is sampled: magnification and minification filter,
@@ -2145,6 +2219,7 @@ struct Pipe {
     mode: u32,
     /// tex0, tex1 and the bump map tex2 (`FS`)
     samplers: [Option<Sampler>; 3],
+    cut: Cut,
     fs: Fs,
     blend: Option<(u32, u32)>,
     depth: Option<u32>,
@@ -2201,8 +2276,11 @@ struct Render {
     stamp: u32,
     /// drawn into since the pixels were last written
     ahead: bool,
-    prog: glow::Program,
-    loc: Vec<Option<glow::UniformLocation>>,
+    program: Program,
+    /// the same at each sample, for `Cut::Sampled`. None: GL cannot.
+    sampled: Option<Program>,
+    #[cfg(all(test, windows))]
+    last_cut: Cut,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     textures: HashMap<u32, Vec<(Upload, Tex)>>,
@@ -3028,18 +3106,20 @@ impl Render {
                 gl.delete_vertex_array(v);
             }
         }
-        super::gl::delete_program(gl, self.prog);
+        for p in [Some(self.program), self.sampled].into_iter().flatten() {
+            super::gl::delete_program(gl, p.prog);
+        }
         if let Some(c) = self.copier {
             super::gl::delete_program(gl, c.prog);
         }
     }
 
     fn new(gl: &glow::Context) -> Render {
-        let prog = super::gl::compile(gl, &format!("{PLACE}{VS}"), FS);
-        let loc = UNIFORMS
-            .iter()
-            .map(|n| unsafe { gl.get_uniform_location(prog, n) })
-            .collect::<Vec<_>>();
+        // `--cut-coverage`: as on a computer whose GL has no shading at each sample, to compare
+        let sampled = (gl.supported_extensions().contains(PER_SAMPLE_EXTENSION)
+            && !recomp::config::env_on("CUT_COVERAGE"))
+        .then(|| Program::new(gl, PER_SAMPLE));
+        let program = Program::new(gl, PER_PIXEL);
         unsafe {
             let vao = gl.create_vertex_array().expect("GL vertex array");
             let vbo = gl.create_buffer().expect("GL buffer");
@@ -3057,10 +3137,6 @@ impl Render {
             gl.enable_vertex_attrib_array(4);
             gl.vertex_attrib_pointer_f32(4, 4, glow::UNSIGNED_BYTE, true, stride, 36);
             gl.bind_vertex_array(None);
-            gl.use_program(Some(prog));
-            gl.uniform_1_i32(loc_of!(loc, "tex0"), 0);
-            gl.uniform_1_i32(loc_of!(loc, "tex1"), 1);
-            gl.uniform_1_i32(loc_of!(loc, "tex2"), 2);
             Render {
                 target: 0,
                 size: (0, 0),
@@ -3087,8 +3163,10 @@ impl Render {
                 },
                 stamp: 0,
                 ahead: false,
-                prog,
-                loc,
+                program,
+                sampled,
+                #[cfg(all(test, windows))]
+                last_cut: Cut::Hard,
                 vao,
                 vbo,
                 textures: HashMap::new(),
@@ -3790,7 +3868,10 @@ impl Render {
         let pipe = Pipe {
             mode: glow::TRIANGLES,
             samplers: [Some(sampler), None, None],
+            cut: Cut::Hard,
             fs: Fs {
+                covered: 0,
+                finer: 0.0,
                 size: self.span(),
                 bump: 0,
                 bump_uv: [0, 0],
@@ -3948,6 +4029,18 @@ impl Render {
         };
         let f = |k: usize| f32::from_bits(rs[k]);
         let fc = argb(rs[RS_FOGCOLOR]);
+        // the alpha test antialiased: only what is in the 3D world (its depth is tested)
+        let test = rs[RS_ALPHATESTENABLE] != 0 && rs[RS_ALPHAFUNC] != 8 && rs[RS_ZENABLE] != 0;
+        let cut = if !test || self.samples == 0 || !SMOOTH_CUTOUTS.get() {
+            Cut::Hard
+        } else if self.sampled.is_some() {
+            Cut::Sampled
+        } else if matches!(rs[RS_ALPHAFUNC], 5 | 7) && rs[RS_ALPHABLENDENABLE] == 0 {
+            // (blending needs the alpha itself)
+            Cut::Covered
+        } else {
+            Cut::Hard
+        };
         // the bump values only with bump mapping on: draws without it stay one batch
         let (t1, t2) = if bump {
             (st.tss[1], st.tss[2])
@@ -4008,6 +4101,13 @@ impl Render {
                 f(RS_FOGTABLEEND),
                 f(RS_FOGTABLEDENSITY),
             ],
+            covered: (cut == Cut::Covered) as i32,
+            // n samples lie 1 / sqrt(n) of a pixel apart: that much finer a mipmap
+            finer: if cut == Cut::Sampled {
+                -0.5 * (self.samples as f32).log2()
+            } else {
+                0.0
+            },
         };
         let blend = (rs[RS_ALPHABLENDENABLE] != 0).then(|| match rs[RS_SRCBLEND] {
             // the "both" factors set the destination's as well
@@ -4025,6 +4125,7 @@ impl Render {
         Pipe {
             mode,
             samplers: [s0.map(|s| s.0), s1.map(|s| s.0), offsets.map(|s| s.0)],
+            cut,
             fs,
             blend,
             depth: (rs[RS_ZENABLE] != 0).then(|| compare(rs[RS_ZFUNC])),
@@ -4046,7 +4147,14 @@ impl Render {
             let bytes =
                 std::slice::from_raw_parts(verts.as_ptr() as *const u8, size_of_val(&verts[..]));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
+            // only for this draw: clears, copies and blits know nothing of it
+            if pipe.cut == Cut::Covered {
+                gl.enable(glow::SAMPLE_ALPHA_TO_COVERAGE);
+            }
             gl.draw_arrays(pipe.mode, 0, verts.len() as i32);
+            if pipe.cut == Cut::Covered {
+                gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE);
+            }
             gl.bind_vertex_array(None);
         }
         self.spare = verts;
@@ -4054,13 +4162,22 @@ impl Render {
 
     /// Set GL up to draw into the target with `pipe`'s state.
     fn apply(&mut self, gl: &glow::Context, pipe: &Pipe) {
-        // Each Render owns its program. Compare this draw's snapshot with the last
+        self.applied = Some(*pipe);
+        #[cfg(all(test, windows))]
+        {
+            self.last_cut = pipe.cut;
+        }
+        // Each Render owns its programs. Compare this draw's snapshot with the last
         // uniforms sent here, even when another thread changed the device state.
-        let have = self.applied.replace(*pipe).map(|o| o.fs);
+        let program = match (pipe.cut, &mut self.sampled) {
+            (Cut::Sampled, Some(p)) => p,
+            _ => &mut self.program,
+        };
+        let have = program.sent.replace(pipe.fs);
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
             gl.viewport(0, 0, self.phys.0 as i32, self.phys.1 as i32);
-            gl.use_program(Some(self.prog));
+            gl.use_program(Some(program.prog));
             for (k, s) in pipe.samplers.iter().enumerate() {
                 let Some(s) = s else { continue };
                 gl.active_texture(glow::TEXTURE0 + k as u32);
@@ -4089,7 +4206,7 @@ impl Render {
             gl.active_texture(glow::TEXTURE0);
             if have != Some(pipe.fs) {
                 let fs = &pipe.fs;
-                let loc = &self.loc;
+                let loc = &program.loc;
                 gl.uniform_4_f32(loc_of!(loc, "size"), fs.size[0], fs.size[1], fs.size[2], fs.size[3]);
                 gl.uniform_2_i32(loc_of!(loc, "textured"), fs.textured[0], fs.textured[1]);
                 gl.uniform_1_i32(loc_of!(loc, "bump"), fs.bump);
@@ -4108,6 +4225,8 @@ impl Render {
                 gl.uniform_1_i32(loc_of!(loc, "fog"), fs.fog);
                 gl.uniform_3_f32_slice(loc_of!(loc, "fog_color"), &fs.fog_color);
                 gl.uniform_3_f32_slice(loc_of!(loc, "fog_table"), &fs.fog_table);
+                gl.uniform_1_i32(loc_of!(loc, "covered"), fs.covered);
+                gl.uniform_1_f32(loc_of!(loc, "finer"), fs.finer);
             }
             match pipe.blend {
                 Some((s, d)) => {
@@ -4424,7 +4543,11 @@ mod tests {
             (
                 blits.chain([r.low, r.color]).collect::<Vec<_>>(),
                 [r.depth, r.ms_color.unwrap()],
-                [r.prog, r.copier.as_ref().unwrap().prog],
+                [
+                    Some(r.program.prog),
+                    r.sampled.as_ref().map(|p| p.prog),
+                    r.copier.as_ref().map(|c| c.prog),
+                ],
             )
         });
         assert_eq!(textures.len(), 3);
@@ -4433,9 +4556,9 @@ mod tests {
             gl.use_program(None);
             textures.iter().filter(|&&t| gl.is_texture(t)).count()
                 + buffers.iter().filter(|&&b| gl.is_renderbuffer(b)).count()
-                + programs.iter().filter(|&&p| gl.is_program(p)).count()
+                + programs.iter().flatten().filter(|&&p| gl.is_program(p)).count()
         };
-        assert_eq!(left(), 7);
+        assert_eq!(left(), 5 + programs.iter().flatten().count());
         thread_gone();
         assert_eq!(left(), 0);
         assert!(RENDER.with_borrow(|r| r.is_none()));
@@ -4609,6 +4732,83 @@ mod tests {
         assert_eq!(s.pixels(other), want);
         assert_eq!(s.pixels(target), want);
         free(p);
+    }
+
+    /// What the alpha test cuts out gets an antialiased edge: computed at each sample, and
+    /// where GL cannot do that by coverage. Not without a depth test (2D: hard as before).
+    #[cfg(windows)]
+    #[test]
+    fn cutouts_are_antialiased() {
+        let _guard = lock(&DEVICE_TEST);
+        let mut call = caller();
+        if !gl::make() {
+            return;
+        }
+        gl::MSAA.set(4);
+        let p = alloc(0x400);
+        let target = surface(&mut call, p, (W, H), ddraw::RGB565);
+        let art = surface(&mut call, p, (8, 8), [0x41, 0x0f00, 0x00f0, 0x000f, 0xf000]);
+        let mut s = Scene::new(&mut call, target, p);
+        // white, the left half transparent
+        s.lock(art, None, |a, pitch| {
+            for (x, y) in (0..8).flat_map(|y| (0..8).map(move |x| (x, y))) {
+                mem().wr16(a + y * pitch + 2 * x, if x < 4 { 0x0fff } else { 0xffff });
+            }
+        });
+        let dev = s.dev;
+        for (k, v) in [(TSS_MAGFILTER, 2), (TSS_MINFILTER, 2), (TSS_ADDRESSU, 3)] {
+            (s.call)(dev_set_texture_stage_state, &[dev, 0, k as u32, v]);
+        }
+        (s.call)(dev_set_render_state, &[dev, RS_ALPHAREF as u32, 0x60]);
+        (s.call)(dev_set_render_state, &[dev, RS_ALPHAFUNC as u32, 5]);
+        // a row of the picture (green, 0...63). The alpha crosses the reference in the middle
+        // of column 31.
+        let mut row = |depth: u32| {
+            for (k, v) in [(RS_ALPHATESTENABLE, 0), (RS_ZENABLE, 0)] {
+                (s.call)(dev_set_render_state, &[dev, k as u32, v]);
+            }
+            (s.call)(dev7_set_texture, &[dev, 0, 0]);
+            s.draw([0, 0, W, H], 0xff00_0000);
+            for (k, v) in [(RS_ALPHATESTENABLE, 1), (RS_ZENABLE, depth)] {
+                (s.call)(dev_set_render_state, &[dev, k as u32, v]);
+            }
+            (s.call)(dev7_set_texture, &[dev, 0, art]);
+            let v = s.p + 0x100;
+            for (k, (x, y)) in (0..).zip([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0f32)]) {
+                let words = [x * 65.0 - 0.5, y * 48.0 - 0.5, 0.0, 1.0].map(f32::to_bits);
+                let all = words.into_iter().chain([u32::MAX, 0, x.to_bits(), y.to_bits()]);
+                for (i, w) in (0..).zip(all) {
+                    mem().wr32(v + 32 * k + 4 * i, w);
+                }
+            }
+            assert_eq!((s.call)(dev_draw_primitive, &[dev, 5, 0x1c4, v, 4, 0]), OK);
+            let px = s.pixels(target);
+            px[24 * W as usize..][..W as usize].iter().map(|v| v >> 5 & 63).collect::<Vec<_>>()
+        };
+        let smooth = |r: &[u16]| {
+            assert!(r[..31].iter().all(|&v| v == 0), "{r:?}");
+            assert!(r[32..].iter().all(|&v| v == 63), "{r:?}");
+            assert!((12..=52).contains(&r[31]), "{r:?}");
+        };
+        let hard = |r: &[u16]| assert!(r.iter().all(|&v| v == 0 || v == 63), "{r:?}");
+        hard(&row(0));
+        smooth(&row(1));
+        assert_eq!(last_cut(), Cut::Sampled);
+        // GL without shading at each sample
+        let gl = gl::current().unwrap();
+        let sampled = RENDER.with_borrow_mut(|r| r.as_mut().unwrap().sampled.take());
+        super::super::gl::delete_program(&gl, sampled.unwrap().prog);
+        smooth(&row(1));
+        assert_eq!(last_cut(), Cut::Covered);
+        hard(&row(0));
+        gl::MSAA.set(0);
+        free(p);
+    }
+
+    /// How the last draw was cut out.
+    #[cfg(windows)]
+    fn last_cut() -> Cut {
+        RENDER.with_borrow(|r| r.as_ref().unwrap().last_cut)
     }
 
     /// A window larger than the target: what DirectDraw wrote is read as written, though the

@@ -286,6 +286,7 @@ impl Game for MyGame {
                 options::fullscreen(),
                 options::widescreen(),
                 options::anti_aliasing(),
+                options::smooth_cutouts(),
                 options::vsync(),
                 options::max_fps(),
                 options::smooth_dxt1(),

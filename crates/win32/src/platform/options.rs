@@ -267,6 +267,16 @@ pub fn anti_aliasing() -> Row {
     )
 }
 
+/// Anti-aliasing for what Direct3D's alpha test cuts out (`d3d::SMOOTH_CUTOUTS`).
+pub fn smooth_cutouts() -> Row {
+    Row::on_off(
+        "Smooth leaves",
+        "Anti-aliasing for leaves, cables and fences too (needs Anti-aliasing)",
+        || super::d3d::SMOOTH_CUTOUTS.get(),
+        |on| super::d3d::SMOOTH_CUTOUTS.set(on),
+    )
+}
+
 pub fn textures() -> Row {
     Row::choice(
         "Textures",
