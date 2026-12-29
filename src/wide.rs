@@ -14,11 +14,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use win32::platform::{alloc, arg, d3d, display, free, guest_call, mem, window};
 
-pub const HOOKS: [(Us, Hook); 5] = [
+pub const HOOKS: [(Us, Hook); 7] = [
     (START_RENDERER, start_renderer),
     (CLIENT_UPDATE, client_update),
     (CHOOSE_MODE, choose_mode),
     (RENDER_VIEW, render_view),
+    (DRAW_MODEL, draw_model),
+    (DRAW_PARTICLES, draw_particles),
     (UPDATE_OVERLAYS, update_overlays),
 ];
 
@@ -264,16 +266,85 @@ fn render_view(c: &mut Cpu) {
     };
     let shell = m.rd32(SHELL.at());
     let menu = shell != 0 && camera == m.rd32(shell + INTERFACE_CAMERA);
-    let (fov, k) = if menu {
-        (camera + CAMERA_FOV + 4, 1.0 / k)
-    } else {
-        (camera + CAMERA_FOV, k)
-    };
+    // 0: across, 4: down
+    let (side, k) = if menu { (4, 1.0 / k) } else { (0, k) };
+    let fov = camera + CAMERA_FOV + side;
     let old = m.rd32(fov);
     m.wr32(fov, widened(f32::from_bits(old), k).to_bits());
+    *VIEW.lock().unwrap() = Some(View {
+        side,
+        fov: f32::from_bits(old),
+        k,
+    });
     call_original(c, RENDER_VIEW.at());
+    *VIEW.lock().unwrap() = None;
     m.wr32(fov, old);
     scope_sides(camera);
+}
+
+/// The view being drawn: which of its fields of view is widened (as an offset: 0 across, 4
+/// down), what the game had there and by how much.
+#[derive(Clone, Copy)]
+struct View {
+    side: u32,
+    fov: f32,
+    k: f32,
+}
+
+static VIEW: Mutex<Option<View>> = Mutex::new(None);
+
+/// d3d.ren 0x10017c44 (the DLL runs at 0x50100000, see `Game::dlls`): draws a model. thiscall,
+/// one argument: the model's object.
+const DRAW_MODEL: Us = Us(0x5011_7c44);
+/// In a model's object: its model. In that: whether it has a field of view of its own, and
+/// what it adds to the camera's (across, down; radians)
+const OBJECT_MODEL: u32 = 0x1bc;
+const MODEL_OWN_FOV: u32 = 0x140;
+const MODEL_ADDS: u32 = 0x144;
+
+/// What a model has to add to the widened field of view to keep its shape. The renderer sizes
+/// such a model by the tangent of half the sum (not by one over it, as the rest of the view):
+/// a wider sum makes it wider. In a view `k` times as wide it takes a `k`th of the width.
+fn added(view: View, adds: f32) -> f32 {
+    widened(view.fov + adds, 1.0 / view.k) - widened(view.fov, view.k)
+}
+
+/// The weapon in the hand has a field of view of its own: the camera's and some degrees more.
+/// Added to the widened one as they are, the weapon would be stretched.
+fn draw_model(c: &mut Cpu) {
+    let m = mem();
+    let view = *VIEW.lock().unwrap();
+    let model = m.rd32(arg(c, 0) + OBJECT_MODEL);
+    let Some(view) = view.filter(|v| v.k != 1.0 && m.rd32(model + MODEL_OWN_FOV) != 0) else {
+        return call_original(c, DRAW_MODEL.at());
+    };
+    let adds = model + MODEL_ADDS + view.side;
+    let old = m.rd32(adds);
+    m.wr32(adds, added(view, f32::from_bits(old)).to_bits());
+    call_original(c, DRAW_MODEL.at());
+    m.wr32(adds, old);
+}
+
+/// d3d.ren 0x1000e090: draws a particle system. One argument: its object.
+const DRAW_PARTICLES: Us = Us(0x5010_e090);
+/// d3d.ren 0x1008b914: one over the tangent of half the field of view across. The particles'
+/// size on the screen is the only one taken from it.
+const PARTICLE_SCALE: Us = Us(0x5018_b914);
+
+/// cshell.dll divides the size of every particle by the screen's width (0x1004a640,
+/// 0x100b5170): smoke, sparks and muzzle flashes would shrink with every column more than 640.
+fn draw_particles(c: &mut Cpu) {
+    let m = mem();
+    // the menus' view keeps its width
+    let wide = VIEW.lock().unwrap().is_some_and(|v| v.side == 0);
+    let old = m.rd32(PARTICLE_SCALE.at());
+    if wide {
+        let columns = m.rd32(SCREEN_WIDTH.at()) as f32;
+        let scale = f32::from_bits(old) * columns / COLUMNS as f32;
+        m.wr32(PARTICLE_SCALE.at(), scale.to_bits());
+    }
+    call_original(c, DRAW_PARTICLES.at());
+    m.wr32(PARTICLE_SCALE.at(), old);
 }
 
 /// cshell.dll 0x100340e0: places the masks before the player's camera. thiscall, the interface
@@ -371,6 +442,16 @@ mod tests {
         // 16:9 and 21:9
         assert!((degrees(90.0, 854.0 / 640.0) - 106.3).abs() < 0.05);
         assert!((degrees(90.0, 1146.0 / 640.0) - 121.6).abs() < 0.1);
+        // the weapon in the hand adds 20 degrees: at 4:3 it is tan(55) times half the screen
+        // wide, and as many of the game's pixels at 16:9
+        let view = View {
+            side: 0,
+            fov: 90_f32.to_radians(),
+            k: 854.0 / 640.0,
+        };
+        let sum = widened(view.fov, view.k) + added(view, 20_f32.to_radians());
+        let pixels = (sum / 2.0).tan() * 427.0;
+        assert!((pixels - 55_f32.to_radians().tan() * 320.0).abs() < 0.01);
         // zoomed in: nearly as many times as wide
         assert!((degrees(20.0, 854.0 / 640.0) - 26.5).abs() < 0.05);
     }

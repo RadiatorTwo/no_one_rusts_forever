@@ -61,6 +61,7 @@
 0x10090de0 HideMuzzleFlash  Particles, model and light off
 0x10090e70 ShowMuzzleFlash  Particles, model and light on
 0x10090f30 PlaceMuzzleFlash  Place of particles, model and light
+0x1004a640 SetupParticles  Set up a particle system; its particles' size is divided by the screen's width
 0x100a2220 InitWeaponBindings  Load the hotkey icons of the ten weapon keys; reads BindingIconAlpha, BindingIconSize
 0x100a2470 DrawWeaponBindings  Column of weapon icons at the right edge; nothing if BindingIconAlpha is below 0.1
 0x100ca410 UpdatePlayerWeapon  First person weapon: place, state, then the muzzle flash
@@ -82,7 +83,9 @@
 0x101d0434 InfiniteAmmo  Flag of the cheat, server side; toggled at 0x100d37b2
 
 # d3d.ren (preferred base 0x10000000)
+0x1000e090 DrawParticles  One particle system; size on the screen = size * width * 0x1008b914 / depth (hooked)
 0x1000f270 ReserveVertices  Room in the vertex buffer; its size (0x1008d51c) outlives the freed buffer (0x1008d524): the DLL must be loaded anew
+0x10017c44 DrawModel  thiscall, the model's object; a model (+1BCh) with a field of view of its own (+140h) adds +144h and +148h to the camera's (hooked)
 0x10037ef0 SelectTextureFormat  Choose compressed format if enabled and enumerated
 0x100385a0 UseTextureFormat  Use selected DXT texture format
 0x1003a684 CheckTextureSize  Check texture data size
@@ -91,6 +94,8 @@
 0x100508b0 DrawParticleSystem  Reject by cull centre and radius, then draw
 0x1006b34a DynamicLightChannel  Transform colour channel c to 2c - 255
 0x10079e30 CompressedTextureSize  Compute DXT level size
+0x1008b8cc CameraFov  Across, down at +4 (radians)
+0x1008b914 ViewScale  One over the tangent of half the field of view across, down at +4
 
 # binkw32.dll (preferred base 0x10000000)
 0x100088d0 FillSound  Load decoded sound into every buffer that is ready; loops until none is

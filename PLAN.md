@@ -35,8 +35,7 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
 ## 4. Port
 
 - [ ] setup from the CD or a CD image (`required`, `video_marker`)
-- [x] high resolution, widescreen, settings ("Widescreen and high resolution"; fullscreen not
-  looked at yet)
+- [x] high resolution, widescreen, settings ("Widescreen and high resolution")
 - [ ] launcher in the game's look (`launcher/src/look.rs`)
 - [ ] gamepad
 - [ ] release (tag `v*`)
@@ -182,8 +181,8 @@ this order:
 1. The final frame rate on a quiet computer is not measured (with `--vsync=0 --max-fps=0`: the
    pictures are paced now).
 2. VSync and Max FPS: done on 2026-12-29 ("VSync and Max FPS"). Open: fullscreen.
-3. Widescreen and high resolution: done on 2026-12-29 ("Widescreen and high resolution"). Open:
-   fullscreen. The dark wedge at the left edge of the hall is the turning UNITY emblem, no fault.
+3. Widescreen and high resolution: done on 2026-12-29 ("Widescreen and high resolution").
+   The dark wedge at the left edge of the hall is the turning UNITY emblem, no fault.
 4. **The bullet tracer's hard edge** is the original's: cshell.dll 0x100b9313 sets a flag that
    aligns the ribbon to the camera's up axis. Clearing it and fading the start colour removes
    the edge (`target/re_resolution/tracer_before_after.png`). Not built in.
@@ -531,7 +530,15 @@ Also learned:
   not met in play), the mouse in the menus, changes of the window in menu and play.
 - Unlimited, saved game in the hall: 262 pictures a second at 640x480, 249 at 2560x1440 (one run
   each).
-- **Open:** fullscreen and Alt+Enter were not looked at (test runs stay in the background).
+- The weapon in the hand has a field of view of its own (the camera's and 20 to 35 degrees more),
+  and d3d.ren sizes it by the tangent of the sum, not by one over it as the rest of the view: with
+  the widened view it was drawn too wide. What it adds is put right for the time of its drawing
+  (0x10017c44). At 4:3, 16:9 and 21:9 it now covers the same pixels, counted from the middle.
+- cshell.dll divides the size of every particle by the screen's width: smoke, sparks and muzzle
+  flashes shrank with the columns. Put right when they are drawn (0x1000e090). Bright pixels of the
+  rifle's flash: 25000 at 4:3; at 21:9 10000 before, 25000 now (two runs each).
+- Fullscreen works (seen by the player, 2026-12-29). **Open:** Alt+Enter in the running game was
+  not reported on.
 
 ### VSync and Max FPS (2026-12-29)
 
