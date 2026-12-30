@@ -1144,6 +1144,17 @@ fn on_event(c: &mut Cpu, e: Event) {
                 turn_take();
             }
             if let (Some(t0), Some(t1)) = (t0, t1) {
+                // a call that holds a picture up, at once and with its time: the cause of a
+                // hitch stands next to the long picture (`stats`: "prof: long picture")
+                if (t1 - t0).as_millis() >= 3 || t1.elapsed().as_millis() >= 3 {
+                    log!(
+                        "prof: slow call {} {:.1} ms +{:.1} ms waiting, at {} ms",
+                        lock(&THUNKS)[k].name,
+                        (t1 - t0).as_secs_f64() * 1000.0,
+                        t1.elapsed().as_secs_f64() * 1000.0,
+                        kernel32::start_time().elapsed().as_millis()
+                    );
+                }
                 prof_add(k, t1 - t0, t1.elapsed());
             }
             c.r[EAX] = r;

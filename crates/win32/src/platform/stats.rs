@@ -122,7 +122,13 @@ fn perf(now: Instant) {
     let p = &mut *PERF.lock().unwrap();
     let start = *p.start.get_or_insert(now);
     if let Some(t) = p.last.replace(now) {
-        p.times.push((now - t).as_secs_f32() * 1000.0);
+        let ms = (now - t).as_secs_f32() * 1000.0;
+        p.times.push(ms);
+        // `--prof`: a long picture at once, beside the slow calls that held it up
+        if ms >= 12.0 && recomp::config::env_on("PROF") {
+            let at = super::kernel32::start_time().elapsed().as_millis();
+            log!("prof: long picture {ms:.1} ms, shown at {at} ms");
+        }
     }
     let place = crate::game::game().place();
     if !place.is_empty() && !p.places.contains(&place) {

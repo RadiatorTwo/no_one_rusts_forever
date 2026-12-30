@@ -41,7 +41,7 @@ use recomp::rt::Cpu;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, mpsc};
 
 const OK: u32 = 0;
 const E_NOINTERFACE: u32 = 0x8000_4002;
@@ -2247,6 +2247,73 @@ enum Upload {
     Dxt1(Option<[bool; 2]>),
 }
 
+/// A DXT1 texture's levels to smooth (`dxt::smooth_chroma`): whose they are (the surface, the
+/// axes it repeats on, the stamp of its pixels) and each level's size and blocks.
+struct SmoothJob {
+    surface: u32,
+    axes: [bool; 2],
+    stamp: u32,
+    levels: Vec<(u32, u32, Vec<u8>)>,
+}
+
+/// The same smoothed: each level as RGBA words.
+struct Smoothed {
+    surface: u32,
+    axes: [bool; 2],
+    stamp: u32,
+    levels: Vec<(u32, u32, Vec<u32>)>,
+}
+
+/// Threads that smooth DXT1 textures while the game goes on. Smoothing takes about 50 ms a
+/// megapixel, and the game loads a texture when it first draws it: ten textures first seen in
+/// one picture held that picture up for 70 ms (NOLF, at a cut of a cutscene's camera). So a
+/// texture is drawn from its blocks as they are at once, and its smoothed pixels replace them
+/// a few pictures later (`Render::take_smoothed`).
+struct Smoother {
+    jobs: mpsc::Sender<SmoothJob>,
+    done: mpsc::Receiver<Smoothed>,
+}
+
+impl Smoother {
+    fn new() -> Smoother {
+        let (jobs, todo) = mpsc::channel::<SmoothJob>();
+        let (out, done) = mpsc::channel();
+        let todo = Arc::new(Mutex::new(todo));
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4);
+        for _ in 0..threads {
+            let (todo, out) = (todo.clone(), out.clone());
+            // (ends when the `Render` that sends the jobs is gone)
+            let work = move || {
+                loop {
+                    let job = lock(&todo).recv();
+                    let Ok(job) = job else { return };
+                    if out.send(job.smoothed()).is_err() {
+                        return;
+                    }
+                }
+            };
+            let _ = std::thread::Builder::new().name("smooth".into()).spawn(work);
+        }
+        Smoother { jobs, done }
+    }
+}
+
+impl SmoothJob {
+    fn smoothed(self) -> Smoothed {
+        let level = |(w, h, blocks): &(u32, u32, Vec<u8>)| {
+            let mut px = dxt::decode(blocks, *w, *h, dxt::DXT1);
+            dxt::smooth_chroma(&mut px, *w as usize, *h as usize, self.axes);
+            (*w, *h, px)
+        };
+        Smoothed {
+            surface: self.surface,
+            axes: self.axes,
+            stamp: self.stamp,
+            levels: self.levels.iter().map(level).collect(),
+        }
+    }
+}
+
 /// The GL side of the device: the render target's framebuffer, and the textures.
 struct Render {
     target: u32,
@@ -2286,6 +2353,8 @@ struct Render {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     textures: HashMap<u32, Vec<(Upload, Tex)>>,
+    /// smooths DXT1 textures beside the game (made with the first one)
+    smoother: Option<Smoother>,
     /// sources of DirectDraw blits drawn by GL (`blit`), by surface and colour key
     blits: HashMap<(u32, Option<(u32, u32)>), Tex>,
     /// the state GL is set up for (`apply`): set again only when it changes
@@ -2692,6 +2761,7 @@ pub fn show(stamp: u32) {
         RENDER.with_borrow_mut(|r| {
             if let Some(r) = r {
                 r.resolve(gl);
+                r.take_smoothed(gl);
             }
         })
     });
@@ -2951,6 +3021,9 @@ pub(super) fn dxt_levels(
     (level, alpha)
 }
 
+/// GL takes DXT blocks as they are.
+const S3TC: &str = "GL_EXT_texture_compression_s3tc";
+
 fn upload_dxt(
     gl: &glow::Context,
     tex: glow::Texture,
@@ -2958,8 +3031,7 @@ fn upload_dxt(
     code: u32,
     smooth: Option<[bool; 2]>,
 ) -> bool {
-    let native = smooth.is_none()
-        && gl.supported_extensions().contains("GL_EXT_texture_compression_s3tc");
+    let native = smooth.is_none() && gl.supported_extensions().contains(S3TC);
     let format = match code {
         dxt::DXT1 => glow::COMPRESSED_RGBA_S3TC_DXT1_EXT,
         dxt::DXT2 | dxt::DXT3 => glow::COMPRESSED_RGBA_S3TC_DXT3_EXT,
@@ -3209,6 +3281,7 @@ impl Render {
                 vao,
                 vbo,
                 textures: HashMap::new(),
+                smoother: None,
                 blits: HashMap::new(),
                 applied: None,
                 params: HashMap::new(),
@@ -3885,7 +3958,17 @@ impl Render {
         if t.stamp != info.stamp {
             // v = 0 is the top row, GL's t = 0 the first row
             t.alpha = if let Some(code) = code {
-                upload_dxt(gl, t.tex, &info, code, smooth)
+                // smoothed beside the game where GL takes the blocks as they are meanwhile
+                let later = smooth.filter(|_| gl.supported_extensions().contains(S3TC));
+                let now = if later.is_some() { None } else { smooth };
+                let alpha = upload_dxt(gl, t.tex, &info, code, now);
+                if let Some(axes) = later {
+                    let mut levels = Vec::new();
+                    dxt_levels(&info, code, |_, w, h, blocks| levels.push((w, h, blocks.to_vec())));
+                    let job = SmoothJob { surface, axes, stamp: info.stamp, levels };
+                    let _ = self.smoother.get_or_insert_with(Smoother::new).jobs.send(job);
+                }
+                alpha
             } else {
                 let px = if info.fmt[0] & DDPF_BUMPDUDV != 0 {
                     d3d_log!("bump map {surface:#x}: {}x{}, format {:x?}", info.w, info.h, info.fmt);
@@ -3908,6 +3991,43 @@ impl Render {
             self.applied = None;
         }
         Some((t.tex, t.keyed, t.alpha))
+    }
+
+    /// At a flip: the textures smoothed since the last one (`Smoother`) take their new pixels,
+    /// unless their surface got other pixels meanwhile or is gone.
+    fn take_smoothed(&mut self, gl: &glow::Context) {
+        let Some(smoother) = &self.smoother else { return };
+        let done: Vec<Smoothed> = smoother.done.try_iter().collect();
+        if done.is_empty() {
+            return;
+        }
+        self.flush_batch(gl);
+        for d in &done {
+            let kind = Upload::Dxt1(Some(d.axes));
+            let variants = self.textures.get(&d.surface);
+            let Some((_, t)) = variants
+                .and_then(|v| v.iter().find(|(k, t)| *k == kind && t.stamp == d.stamp))
+            else {
+                continue;
+            };
+            // SAFETY: the renderer owns the current context and texture; each slice is one
+            // level's w*h RGBA words
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(t.tex));
+                for (level, (w, h, px)) in d.levels.iter().enumerate() {
+                    let bytes = std::slice::from_raw_parts(px.as_ptr().cast(), px.len() * 4);
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D, level as i32, glow::RGBA8 as i32, *w as i32, *h as i32,
+                        0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(bytes)),
+                    );
+                }
+            }
+            if recomp::config::env_on("DXT_LOG") {
+                log!("smoothed DXT1 {}x{} levels={}", d.levels[0].0, d.levels[0].1, d.levels.len());
+            }
+        }
+        // (a texture was bound)
+        self.applied = None;
     }
 
     /// The source of a DirectDraw blit as a texture: colour-keyed texels transparent.
