@@ -3,6 +3,19 @@
 
 use eframe::egui::{self, Color32, Frame, Painter, Rect, Response, RichText, StrokeKind, Ui, Vec2};
 
+/// The tabs as a list at the left of their contents (`Look::side_tabs`), in points.
+pub struct SideTabs {
+    /// the list's width, and the gap between it and the contents
+    pub width: f32,
+    pub gap: f32,
+    /// a tab's height
+    pub tab_height: f32,
+    /// around the tabs inside the list
+    pub margin: Vec2,
+    /// kept free at the right of the contents, for the background
+    pub right: f32,
+}
+
 /// The launcher's drawing: the window, its tabs, sections, buttons and dialogs. The launcher
 /// decides what is shown and where; a `Look` only how. Every method has a plain default.
 pub trait Look {
@@ -30,7 +43,16 @@ pub trait Look {
         });
     }
 
-    /// One tab of the row of tabs; `on`: the tab shown.
+    /// The tabs as a list at the left, as many games' menus have them; None: a row above the
+    /// contents.
+    fn side_tabs(&self) -> Option<SideTabs> {
+        None
+    }
+
+    /// The ground of the list of tabs (`side_tabs`; drawn before them).
+    fn menu(&self, _painter: &Painter, _rect: Rect) {}
+
+    /// One tab of the row (or list) of tabs; `on`: the tab shown.
     fn tab(&self, ui: &mut Ui, text: &str, size: Vec2, on: bool) -> Response {
         ui.add_sized(size, egui::Button::selectable(on, text))
     }

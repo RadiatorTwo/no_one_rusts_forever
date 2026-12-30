@@ -19,7 +19,7 @@ pub mod look;
 mod saves;
 
 pub use eframe::{self, egui};
-pub use look::{Look, Plain};
+pub use look::{Look, Plain, SideTabs};
 
 use eframe::egui::{ComboBox, RichText, Sense, vec2};
 use std::path::{Path, PathBuf};
@@ -492,6 +492,15 @@ impl App {
         v
     }
 
+    /// The row or list of tabs, each `size` large; a click shows one.
+    fn tabs(&mut self, ui: &mut egui::Ui, titles: &[&str], size: egui::Vec2) {
+        for (i, t) in titles.iter().enumerate() {
+            if self.l.look.tab(ui, t, size, self.tab == i).clicked() {
+                self.tab = i;
+            }
+        }
+    }
+
     fn game_tab(&mut self, ui: &mut egui::Ui) {
         let mut install = false;
         let look = &*self.l.look;
@@ -833,25 +842,35 @@ impl eframe::App for App {
                     .look
                     .header(ui, win32::setup::title(), self.l.version);
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                let side = self.l.look.side_tabs();
+                let mut top = ui.cursor().top();
+                if let Some(side) = &side {
+                    top += 10.0;
                     let n = titles.len() as f32;
-                    let w = ((ui.available_width() - 8.0 * (n - 1.0)) / n).min(140.0);
-                    for (i, t) in titles.iter().enumerate() {
-                        if self
-                            .l
-                            .look
-                            .tab(ui, t, vec2(w, 30.0), self.tab == i)
-                            .clicked()
-                        {
-                            self.tab = i;
-                        }
-                    }
-                });
-                ui.add_space(10.0);
+                    let list = egui::Rect::from_min_size(
+                        egui::pos2(inner.left(), top),
+                        vec2(side.width, side.tab_height * n + 2.0 * side.margin.y),
+                    );
+                    self.l.look.menu(ui.painter(), list);
+                    let tabs = list.shrink2(side.margin);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(tabs), |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        self.tabs(ui, &titles, vec2(tabs.width(), side.tab_height));
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let n = titles.len() as f32;
+                        let w = ((ui.available_width() - 8.0 * (n - 1.0)) / n).min(140.0);
+                        self.tabs(ui, &titles, vec2(w, 30.0));
+                    });
+                    ui.add_space(10.0);
+                    top = ui.cursor().top();
+                }
+                let (left, right) = side.map_or((0.0, 0.0), |s| (s.width + s.gap, s.right));
                 let rect = egui::Rect::from_min_max(
-                    ui.cursor().min,
-                    egui::pos2(inner.right(), inner.bottom() - 54.0),
+                    egui::pos2(inner.left() + left, top),
+                    egui::pos2(inner.right() - right, inner.bottom() - 54.0),
                 );
                 self.l.look.panel(ui.painter(), rect);
                 ui.scope_builder(
@@ -896,7 +915,13 @@ impl eframe::App for App {
                     if self.status.error {
                         text = text.color(self.l.look.error_colour());
                     }
-                    ui.label(text);
+                    // a long line is broken before the Play button
+                    let room = vec2(ui.available_width() - 200.0, ui.spacing().interact_size.y);
+                    ui.allocate_ui_with_layout(
+                        room,
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| ui.add(egui::Label::new(text).wrap()),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_enabled_ui(!self.busy, |ui| {
                             if self

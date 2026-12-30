@@ -32,6 +32,8 @@ jobs:
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item target/dist/no_one_rusts_forever.exe, launcher/target/release/no_one_rusts_forever-launcher.exe, README.md, LICENSE $name
           Copy-Item -Recurse dist/game_files $name
+          New-Item -ItemType Directory "$name/licenses" | Out-Null
+          Copy-Item launcher/assets/OFL-*.txt "$name/licenses"
           Compress-Archive -Path $name -DestinationPath "$name.zip"
       - uses: actions/upload-artifact@v4
         with:
@@ -58,6 +60,8 @@ jobs:
           mkdir "$name"
           cp target/dist/no_one_rusts_forever launcher/target/release/no_one_rusts_forever-launcher README.md LICENSE "$name"
           cp -r dist/game_files "$name"
+          mkdir "$name/licenses"
+          cp launcher/assets/OFL-*.txt "$name/licenses"
           tar czf "$name.tar.gz" "$name"
       - uses: actions/upload-artifact@v4
         with:

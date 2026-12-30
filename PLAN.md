@@ -36,7 +36,8 @@ Framework in `crates/`: copied from recomp_kit e0aed7b 2026-12-25.
 
 - [ ] setup from the CD or a CD image (`required`, `video_marker`)
 - [x] high resolution, widescreen, settings ("Widescreen and high resolution")
-- [ ] launcher in the game's look (`launcher/src/look.rs`)
+- [x] launcher in the game's look (`launcher/src/look.rs`): all drawn, colours measured in the menus,
+  the tabs as the game's list of words at the left (`Look::side_tabs` in `crates/launcher`)
 - [ ] gamepad
 - [ ] release (tag `v*`)
 
