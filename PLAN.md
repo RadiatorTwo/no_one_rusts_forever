@@ -193,6 +193,81 @@ ear, the mouse cursor in the menu (not visible in screenshots), a real keyboard 
 Learned about working with agents: a task ends with its turn, so runs left in the background are
 lost; a new EXE compiles 15 to 30 s first, which a time limit must allow for.
 
+### Speed in a level (2026-12-30)
+
+- Measured (`target/perf/`: go.py, cmp.py, raw.py, host.py, sym.py; never commit) with the player's
+  settings (2560x1440, 8x, unlimited) and their saved game in m01s03 (a cutscene, then play), a
+  window in the background, 5800X3D and RTX 4090: 255 to 275 pictures a second over 30 s, single
+  pictures of 70 to 95 ms, runs of 12 to 20 ms.
+- Where the game thread is (`--sample --sample-raw`, 30 s): d3d.ren 49 to 51 %, lithtech.exe 26 %,
+  our code 18 to 20 %, the GPU's driver under 2 %. d3d.ren's three largest are x87 through and
+  through (0x10008fd4 8.5 %, 0x10006840 6.2 %, 0x10007620 6.1 %; a model's vertices 0x1007cbd4,
+  0x1007b480, 0x1007a6b0 about 8 %), lithtech.exe's 0x434360 5 %, 0x489270 3 %. 530 to 1040
+  DrawPrimitive calls a picture.
+- **Done:** functions of the DLLs are found by a hash table (`rt::Far`) instead of a binary search
+  over 20 000: `rt_lookup` 9.3 % -> 1.3 % of the samples; pictures a second 257 to 270 -> 269 to
+  273 (two runs each, the runs differ by 5 %).
+- **Done:** DXT1 textures are smoothed on threads of their own (`d3d::Smoother`) and drawn from
+  their blocks until then. The game loads a texture when it first draws it; ten in one picture
+  were 70 to 95 ms (at 14 s of the run, a cut of the camera), now 29 to 38. 75 of 75 came smoothed.
+- `--prof` now logs every import call of 3 ms and more and every picture of 12 ms and more with
+  their times ("prof: slow call", "prof: long picture"): a hitch's cause stands beside it.
+- **Done:** x87 arithmetic under 24 bits to nearest (the control word the game draws with) is
+  shorter (`lift/x87.rs`, `floats`): values known to have 24 bits (floats loaded, results of
+  this arithmetic, `Lifter::f24`) are not tested again, the result's range is one test instead
+  of two, an exact zero (a product with zero) no longer takes the general way of ~60
+  instructions, and a store to a float is the SSE's conversion. An operation was ~22 host
+  instructions and is 10 to 13. 278 to 287 -> 334 to 342 pictures a second (two runs each).
+  recomp's x87 tests pass unchanged.
+- **Done:** d3d.ren's three largest functions are Rust (`src/render.rs`, GUIDE 8a point 4): a
+  model piece's vertices through the bones with their colour from the lights (0x10008fd4, both
+  its ways: one level of detail, and between two), and its triangles against the view's edges,
+  back faces out, through the projection into the vertex buffer (0x10007620, and 0x10006840
+  for models drawn behind the rest). The same operations in the same order on `f32` (the
+  game draws under 24 bits to nearest); under another control word, or with a function per
+  vertex that the hook does not know, the game's own runs (none did in the test run).
+  `--check-hooks` runs both and compares every byte (the vertices, and for the triangles
+  what goes to Direct3D): 380 000 calls in the test run, 0 different. Pictures a second:
+  337 and 344 -> 406 and 407 (runs taken in turns). d3d.ren 53 % -> 35 % of the game thread.
+  - The game's function that cuts a triangle at the view's edges (0x10003c40) leaves three
+    bytes of each new corner as they were in memory (the specular colour: whatever was on the
+    stack). The hook sets them to what the other corners have.
+  - The cache of compiled code was valid for one set of hooks only, without saying so: a
+    switch that hooks one function more (`--check-hooks`) read the other's file and stopped
+    with "DuplicateDefinition". The hooks are part of its key now (`jit::with_hooks`).
+    **For recomp_kit too** (ask the user).
+- **Done:** in a run under 24 bits to nearest an x87 value is a float wherever it can be (a
+  float loaded, a result, fld1/fldz, a 16-bit fild, fchs/fabs of one): an operation on two of
+  them is the F32 operation and four instructions on its bits (a normal float above FLT_MIN,
+  or an exact zero), without conversions and joins (`lift/x87.rs`: `arith24`, `floats32`,
+  `normal32`). Where that is not the FPU's result the run goes on in a careful version from
+  that instruction (`leave24`, `Lifter::slow24`: the registers in `Cpu::st`, each operation
+  `rt_fpu_round`). An operand that is no float keeps the double way. `Lifter::f24` is gone.
+  Test `x87_float_chain` (tests/x87.rs), `x87_bench` with 0x07f: 17 to 19 ns a point -> 9.5
+  (the plain double version 8.0). With the hooks: 475 and 478 -> 509, 527 and 520 pictures
+  a second. `--check-hooks` with it: 540 000 calls, 0 different (the game's three functions
+  run through this code there), and the picture is right (a screenshot in the yard).
+  Not measured: how often game code leaves to the careful version. **For recomp_kit too**
+  (ask the user).
+- All states once more on a quiet machine (the runs above were taken while other builds ran:
+  only pairs taken in turns compare): start of the day 294, with lookup, smoother and the
+  first x87 change 378, with the hooks 475 and 478, with the float operations 509 to 527.
+  The player's aim, as GUIDE 8a's: about 1000 on this computer. **Not reached.**
+- **Open**, by what they would bring:
+  1. The game's own code is 68 % of the game thread with the hooks (d3d.ren 35 %, lithtech.exe
+     32 %), and no function stands out any more: lithtech.exe 0x434360 5.1 %, 0x489270 3.9 %,
+     0x444820 and 0x444580 2 % each; d3d.ren's model code 0x1007cbd4 4.4 %, 0x1007b480 4.0 %,
+     0x1007a6b0 1.7 %, the cutting 0x10003c40 2.1 %. Ways: the lifter (in a function's machine
+     code a fifth of the samples were loads and stores of the stack frame, values that found
+     no register; the general version reads seven mode variables at every operation: one that
+     only calls `rt_fpu_round`, and a version of its own for 0xe3f), and further hooks, each
+     worth what its function takes.
+  2. The 29 ms left of the texture hitch (the other formats' pixels and mipmaps, the copy in
+     `ddraw::load`) and the runs of 12 to 20 ms without a slow call (the game's code: which
+     function is not known).
+  3. Our Direct3D per draw call (about 5 %): 500 to 1000 calls a picture.
+  4. Fullscreen and a real mouse cannot be run in the background: not measured.
+
 ### Memory over several missions (2026-12-28)
 
 - Measured (`target/mem/`: run.py, sheet.py, a folder a run; never commit): menu, New Game, the

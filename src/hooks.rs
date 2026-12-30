@@ -29,7 +29,8 @@ pub fn all() -> Vec<(u32, Hook)> {
         (OPEN_FILM, open_film),
         (FILL_RECT, fill_rect),
     ];
-    let all = table.iter().chain(&crate::wide::HOOKS);
+    let render = crate::render::hooks();
+    let all = table.iter().chain(&crate::wide::HOOKS).chain(&render);
     all.map(|&(a, h)| (a.at(), h)).collect()
 }
 

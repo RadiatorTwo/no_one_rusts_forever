@@ -96,6 +96,22 @@
 0x101d0434 InfiniteAmmo  Flag of the cheat, server side; toggled at 0x100d37b2
 
 # d3d.ren (preferred base 0x10000000)
+0x10003ad0 VertexUvNone  Called for each vertex of a model piece: nothing
+0x10003ae0 VertexUvFromNormal  The same: texture coordinates from the normal (environment map); fastcall state, source vertex; the screen vertex on the stack
+0x10003b50 VertexUvFromLight  The same: the sun's brightness at the normal in both coordinates
+0x10003a10 CornerUvOwn  Called for each corner of a drawn triangle (state +434h; ecx the drawn vertex, edx the transformed one, on the stack the triangle's pair): the triangle's texture coordinates plus 0x1008ac90
+0x10003a40 CornerUvOwnAndScaled  The same, and a second pair scaled by 0x1008ac74
+0x10003a80 CornerUvKept  The transformed vertex's pair
+0x10003aa0 CornerUvOwnAndKept  The triangle's pair, the vertex's as the second
+0x10003bb0 CopyVertex20  Copies a drawn vertex of 20h bytes (state +43Ch); 0x10003bf0 one of 28h
+0x10003c40 CutPolygon20  Cuts a polygon at the view's edges (state +440h): fastcall edges, pointer to the polygon's pointer; pointer to the count; 0 if nothing is left. 0x100051a0 for vertices of 28h
+0x10006840 DrawTrianglesBehind  As DrawTriangles for a model with flag 40h: depth and 1/w as if 7 farther away (hooked: src/render.rs)
+0x10007620 DrawTriangles  thiscall state; piece (+14h triangles of 20h bytes: three indices, at +8 three texture pairs; +18h count), transformed vertices: against the view's edges (0x1008b874 which, 0x1008b908 near, 0x1008b910 far), cut, back faces out (0x1008bd4c mirrored), through the projection (0x1008ba1c) into the vertex buffer (state +448h) (hooked: src/render.rs). Chosen at 0x10008da0, with 0x10008340 (no edges), 0x100086f0, 0x10008680
+0x1007dc60 VertexBufferDraw  thiscall buffer; device, primitive, vertices: unlock and DrawPrimitiveVB (+1Ch written, +20h room, +34h locked, +38h where the lock begins)
+0x1007de00 VertexBufferNext  The next of its Direct3D buffers
+0x1007dee0 VertexBufferLock  Where the next vertex goes
+0x10008e10 TransformPieces  Every piece of a model through TransformVertices
+0x10008fd4 TransformVertices  thiscall state; piece (+4 vertices, +8 count), next detail's piece, screen vertices, function per vertex (state +42Ch), bone matrices: weights through the bones, divide by w, colour from the sun (+668h..+68Ch) and the lights (+2FCh, 2Ch each) (hooked: src/render.rs)
 0x1000e090 DrawParticles  One particle system; size on the screen = size * width * 0x1008b914 / depth (hooked)
 0x1000f270 ReserveVertices  Room in the vertex buffer; its size (0x1008d51c) outlives the freed buffer (0x1008d524): the DLL must be loaded anew
 0x10017c44 DrawModel  thiscall, the model's object; a model (+1BCh) with a field of view of its own (+140h) adds +144h and +148h to the camera's (hooked)

@@ -2,6 +2,7 @@
 //! plain Windows. The program (main.rs) runs it; the launcher (launcher/) shows its settings.
 
 pub mod hooks;
+mod render;
 mod wide;
 
 use recomp::smc::SmcSpec;
