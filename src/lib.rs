@@ -2,6 +2,8 @@
 //! plain Windows. The program (main.rs) runs it; the launcher (launcher/) shows its settings.
 
 pub mod hooks;
+mod icons;
+mod motion;
 mod render;
 mod wide;
 
@@ -276,6 +278,10 @@ impl Game for MyGame {
 
     fn d3d_smooth_dxt1(&self) -> bool {
         win32::platform::options::SMOOTH_DXT1.get()
+    }
+
+    fn finer_texture(&self, px: &[u32], w: u32, h: u32) -> Option<Vec<u32>> {
+        icons::finer(px, w, h)
     }
 
     fn options(&self) -> Vec<win32::platform::options::Page> {

@@ -40,6 +40,20 @@
 0x4b0e0c ScreenWidth  As the renderer was started
 0x4b0e10 ScreenHeight  As the renderer was started
 0x4b0e14 RendererRuns  Flag
+0x404bd0 ClientMoveObject  The client's MoveObject
+0x404cf0 UpdateMovement  thiscall; {object, time, way (out)}: velocity and acceleration for a time (hooked: src/motion.rs)
+0x415160 PolygonInBox  Whether a polygon is in the box 0x4af254 (hooked: src/motion.rs)
+0x416e00 CylinderPolygon  Cylinder against polygon; 0x4176e0 pushes out, x1.01
+0x417dc0 CollideWorld  A move against a world, up to 40 rounds
+0x4181b0 MoveBox  Box and corners of a move; 0x418430 too
+0x419940 CollideCylinder  The same for a cylinder (the player: object +8Ch & 10h)
+0x41a100 FindGround  Polygon under a box; normal.y must be over 0.1. Lifts by the box's deepest corner (hooked: src/motion.rs)
+0x41a6a0 ImpulseAndPlane  Velocity after a hit, the plane stood on
+0x436f40 ReadInput  Devices to actions: relative axes as a rate from the events' time stamps, given out over the frames
+0x44fdf0 StepVelocity  Object +C4h velocity, +D0h acceleration, +DCh friction
+0x4508f0 SetStandingOn  Object +E8h what it stands on, +ECh its polygon
+0x450d20 MoveObject  0x451440 loops over the objects, 0x4529f0 object against object
+0x4af254 MoveBoxPlanes  Box of the move; 0x4af310 its four lower corners (12 bytes each), 0x4af520 start, 0x4af52c end
 
 # cshell.dll (preferred base 0x10000000)
 0x1000e6d0 ChooseMode  Display menu: start the renderer with the chosen mode; 0 when it is the present one (hooked: always 0)
@@ -86,6 +100,15 @@
 0x100ed4b0 ScanBitmapFont  Find glyph boundaries at black columns
 0x1011b458 NumberFontBack  Ammunition counter shadow
 0x1011b45c NumberFontFore  Ammunition counter foreground
+0x10058b20 UpdateOnGround  CMoveMgr: +4 object, +78h on the ground, +90h last fall height, +94h jumped
+0x1005a4b0 UpdatePushers  Pushers of the CMoveMgr
+0x1005abd0 MoveLocalSolidObject  Moves the player; drops ways under 0.1 unit (square 0x100f8628)
+0x1005ae10 UpdateFriction  The player's deceleration
+0x1005b0a0 UpdatePlayer  thiscall CMoveMgr: a frame of the player's movement (hooked: src/motion.rs)
+0x10074580 CameraPlace  Shell +2D96Ch frame time, +30A34h camera offset
+0x10074690 CameraRotation  Mouse axes, LookSpring, MouseInvertY; shell +2D8C0h pitch, yaw, roll, +2D8B0h rotation
+0x100752d0 CameraShake  Random per frame
+0x10080560 HeadBob  0x10080d80 too
 
 # object.lto (preferred base 0x10000000)
 0x100fdf90 PlayerActivate  E: ray to ActivateDistance; activates the object hit, for level geometry plays the surface's ActivationSnd

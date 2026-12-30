@@ -606,8 +606,56 @@ Also learned:
 - **Open, before copying to recomp_kit:** `gl_here` in `crates/win32/src/platform/window.rs` keeps
   only one spare GL context. Several threads that begin to draw while the window's thread waits for
   them without pumping messages could wait forever. Not seen in this game.
-- Open: walking is 4 to 5 % faster at 40 than at 180 pictures a second, before and after alike
-  (the client's own movement steps).
+- Walking was 4 to 5 % faster at 40 than at 180 pictures a second: solved, see "Walking at edges".
+
+### Walking at edges (2026-12-30)
+
+Reported: walking at edges goes wrong, worse at a high frame rate. Three causes, all in the
+original, all fixed in `src/motion.rs`:
+
+- The ground under a box (lithtech.exe 0x41a100) was a polygon's plane without its end: at an edge
+  the box was lifted by a corner that is beyond the polygon, lost the ground, fell, was lifted
+  again. At 30 pictures a second hops of up to 20 units, at 600 the player hung at the edge while
+  the fall speed grew. Now the corners count only as deep as the polygon's part inside the box.
+- cshell.dll 0x1005abd0 drops a way shorter than 0.1 unit: many a picture's at a high rate. Kept and
+  added to the next one.
+- The speed limit comes before the whole frame's acceleration: 330, 305, 286 units/s at 30, 60, 600
+  pictures a second. The player's movement now runs in steps of at most 4 ms: 286 at each.
+
+The same scripted walk, all ways up and down added, at 30 / 60 / 600 pictures a second: 415 / 539 /
+4474 units before (stuck at 600), 292 / 310 / 324 now. Left: at 600 single pictures (3 ms) off the
+ground on slopes, about 6 %, not visible. `--player-log=file` writes place, speed and camera
+of every picture.
+
+### An uneasy picture at 30 pictures a second (2026-12-30)
+
+- Measured even before the fixes: the time between pictures (33.3 ms +- 0.2), the game's time step.
+- Uneven: the walk (above: 15 % too fast, hops of 20 units, the camera with it), and the mouse. Our
+  DirectInput buffer holds 256 events a device; a mouse with 8000 reports a second fills it in 16 ms
+  and the rest of the picture's motion was lost: a turn of 1709 degrees became 827 at 30 pictures a
+  second. Motion of the same millisecond is now one event (`add_motion` in dinput.rs): 1709 at 30,
+  each picture's turn the same within 3 %. At 1000 reports nothing was lost before either.
+- Not tested: fullscreen, and by hand with a real mouse.
+- Possible still: at a low Max FPS the finished picture waits for its turn (about 31 of 33 ms), so what
+  is seen is a picture older than it need be. Drawing after the wait would halve that.
+
+### HUD icons and texts (2026-12-30)
+
+The game draws its 2D for 480 rows; the renderer enlarged it with every texel a square.
+
+- 2D rectangles of one unfiltered texture without depth, and DirectDraw blits onto the picture, are
+  smoothed (`Enlarged` in d3d.rs): Catmull-Rom out of 4x4 texels, none from outside the drawn
+  rectangle, colours weighted by alpha.
+- The HUD's icons are 24x24 (`INTERFACE/PHOTOS/.../X_SM.PCX`), the weapon choice's 48x48 (`X.PCX`).
+  The renderer now gets the large one for the small one (`Game::finer_texture`, `src/icons.rs`),
+  recognised by its pixels: d3d.ren has them in the top left of a 32x32 tile, colours up to 17 of 255
+  lower (cut to 16, then to 15 bits). All 73 have a large one.
+- What a rectangle shows (`Enlarged::texels`) goes with its vertices, not as a uniform: letters stay
+  one batch. Old and new in turns, five runs each: 3.75 and
+  3.81 ms a picture (median), the runs of either 3.5 to 4.0 (OBS was running).
+- `--shot` stopped after the first pictures in four of about 30 runs, while the game ran on at 870
+  pictures a second without handing any over: as a minimised
+  window would, but that is a guess: with the window watched all pictures were written.
 
 ### Widescreen and high resolution (2026-12-29)
 

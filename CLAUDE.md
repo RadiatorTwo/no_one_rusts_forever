@@ -50,13 +50,16 @@ boundaries (`data/functions.json`) and our notes by address (`data/symbols.txt`)
 - `src/hooks.rs`: game functions replaced by Rust (`call_original` runs the game's own).
 - `src/wide.rs`: the game's size by the window's shape, the wider view (PLAN.md, "Widescreen and
   high resolution").
+- `src/motion.rs`: the player's movement and the ground under it, the same at every frame rate;
+  `src/icons.rs`: the HUD's icons in twice as many pixels (PLAN.md, "Walking at edges", "HUD icons").
 - `data/symbols.txt`: what we know about the game's functions and data, by address.
 - Switches are command-line options of the EXE (`recomp::config::env` reads `--name=value`,
   or `--name` alone for 1; no environment variable is read): `--trace-api` every import call,
   `--trace-msg` window messages, `--watch` where the game is every 2 s, `--shot=file.png`
   screenshots, `--input="5000:click@320,240 8000:Enter"` scripted input, `--record=file.txt`
   records input, `--no-video`, `--window=1280x960`, `--vsync=0 --max-fps=0` unlimited
-  (measurements; not saved), `--picture-log=file` every picture's time, `--count=file` calls per function. The
+  (measurements; not saved), `--picture-log=file` every picture's time, `--count=file` calls per function,
+  `--player-log=file` the player's place, speed and camera at every picture. The
   EXE's path, if given, is the first argument that is not an option.
 
 ## Known facts about the game

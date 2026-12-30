@@ -1945,6 +1945,8 @@ PER_SAMPLE out vec4 specular;
 PER_SAMPLE out vec2 uv0;
 PER_SAMPLE out vec2 uv1;
 PER_SAMPLE out float eye;
+// for `smoothed` in the fragment shader: `Enlarged::texels` out of the second coordinates
+flat out ivec4 texels;
 void main() {
     float w = pos.w != 0.0 ? 1.0 / pos.w : 1.0;
     gl_Position = place(pos.xyz, w);
@@ -1954,6 +1956,8 @@ void main() {
     specular = spe.bgra;
     uv0 = t0;
     uv1 = t1;
+    ivec2 ends = ivec2(t1);
+    texels = ivec4(ends & 2047, ends >> 11);
 }
 "#;
 
@@ -1987,6 +1991,9 @@ uniform float alpha_ref;
 uniform int covered;
 // added to the mipmap level: `Cut::Sampled` reads the texture at every sample, so finer
 uniform float finer;
+// `Enlarged`: how tex0 is smoothed (0 not), and the first and last texel of the drawn rectangle
+uniform int enlarged;
+flat in ivec4 texels;
 uniform int add_specular;
 uniform int fog;
 uniform vec3 fog_color;
@@ -2059,10 +2066,34 @@ float coverage(float a, float change) {
     return clamp((a * 255.0 - least + 0.5) / max(change * 255.0, 1e-3) + 0.5, 0.0, 1.0);
 }
 
+// The weights of the four texels around a place `f` behind the second one (Catmull-Rom).
+vec4 weights(float f) {
+    float g = 1.0 - f;
+    return 0.5 * vec4(-f * g * g, 2.0 + f * f * (3.0 * f - 5.0), 2.0 + g * g * (3.0 * g - 5.0), -g * f * f);
+}
+
+// tex0 at `uv` out of 4x4 texels, none from outside the drawn rectangle. Where alpha says what
+// is drawn, each texel's colour counts by its alpha: a transparent one has any colour.
+vec4 smoothed(vec2 uv) {
+    vec2 p = uv * vec2(textureSize(tex0, 0)) - 0.5;
+    ivec2 at = ivec2(floor(p));
+    vec2 f = p - floor(p);
+    vec4 wx = weights(f.x);
+    vec4 wy = weights(f.y);
+    vec4 sum = vec4(0.0);
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+        vec4 t = texelFetch(tex0, clamp(at + ivec2(x, y) - 1, texels.xy, texels.zw), 0);
+        if (enlarged > 1) t.rgb *= t.a;
+        sum += wx[x] * wy[y] * t;
+    }
+    if (enlarged > 1 && sum.a > 0.0) sum.rgb /= sum.a;
+    return clamp(sum, 0.0, 1.0);
+}
+
 void main() {
     vec4 cur = diffuse;
-    vec4 t0 = textured.x != 0 ? texture(tex0, uv0, finer) : vec4(1.0);
-    if (keyed.x != 0 && t0.a < 0.5) discard;
+    vec4 t0 = textured.x == 0 ? vec4(1.0) : enlarged != 0 ? smoothed(uv0) : texture(tex0, uv0, finer);
+    if (keyed.x != 0 && t0.a < (enlarged == 3 ? 1.0 / 255.0 : 0.5)) discard;
     if (color_op0.x != 1) {
         cur = clamp(vec4(op(color_op0, t0, cur).rgb, op(alpha_op0, t0, cur).a), 0.0, 1.0);
         if (color_op1.x != 1) {
@@ -2109,7 +2140,7 @@ macro_rules! loc_of {
     };
 }
 
-const UNIFORMS: [&str; 23] = [
+const UNIFORMS: [&str; 24] = [
     "size",
     "tex0",
     "tex1",
@@ -2133,6 +2164,7 @@ const UNIFORMS: [&str; 23] = [
     "bump_l",
     "covered",
     "finer",
+    "enlarged",
 ];
 
 /// Before `VS` and `FS`: the inputs at the pixel, or at each sample, which makes GL run the
@@ -2205,6 +2237,59 @@ struct Fs {
     fog_table: [f32; 3],
     covered: i32,
     finer: f32,
+    /// `Enlarged::kind`
+    enlarged: i32,
+}
+
+/// 2D pictures and texts drawn texel by pixel (HUD, icons) in a framebuffer finer than the game's
+/// picture: smoothed from the texels around (`smoothed` in `FS`) instead of big squares.
+/// `kind`: 0 not, 1 the colours alone, 2 colours by their alpha and a hard edge, 3 colours by
+/// their alpha, blended by it. `texels`: first and last column and row (x0, y0, x1, y1).
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+struct Enlarged {
+    kind: i32,
+    texels: [i32; 4],
+}
+
+impl Enlarged {
+    /// Put the texels into the vertices, whose second coordinates nothing else uses: as a uniform
+    /// each letter of a text would be a draw of its own.
+    fn put(&self, vs: &mut [Vertex]) {
+        let [x0, y0, x1, y1] = self.texels;
+        for v in vs {
+            v.uv[1] = [(x0 | x1 << 11) as f32, (y0 | y1 << 11) as f32];
+        }
+    }
+}
+
+/// The texels a textured rectangle shows, when `vs` is one (two triangles along the axes) that
+/// shows each larger than a pixel of the framebuffer; `scale`: framebuffer pixels per pixel.
+fn enlarged_texels(vs: &[Vertex], size: (u32, u32), scale: (f32, f32)) -> Option<[i32; 4]> {
+    if vs.len() != 6 {
+        return None;
+    }
+    let ends = |f: &dyn Fn(&Vertex) -> f32| {
+        let (a, b) = vs.iter().map(f).fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v), b.max(v)));
+        let corners = vs.iter().all(|v| f(v) == a || f(v) == b);
+        (corners && a < b).then_some((a, b))
+    };
+    let axis = |k: usize, size: u32, scale: f32| {
+        let (a, b) = ends(&|v| v.pos[k])?;
+        let (u, v) = ends(&|v| v.uv[0][k])?;
+        // the texture runs along the axis, not across
+        let start = vs.iter().find(|q| q.pos[k] == a)?.uv[0][k];
+        if vs.iter().any(|q| (q.pos[k] == a) != (q.uv[0][k] == start)) {
+            return None;
+        }
+        let (u, v) = (u * size as f32, v * size as f32);
+        // (a texel not even half drawn is not meant)
+        let texels = [(u + 0.5).floor() as i32, (v + 0.5).floor() as i32 - 1];
+        // (11 bits: `Enlarged::put`)
+        let inside = texels[0] >= 0 && texels[0] <= texels[1] && texels[1] < size.min(2048) as i32;
+        (inside && (b - a) * scale > (v - u) * 1.01).then_some(texels)
+    };
+    let (x, y) = (axis(0, size.0, scale.0)?, axis(1, size.1, scale.1)?);
+    Some([x[0], y[0], x[1], y[1]])
 }
 
 /// A texture stage's GL texture and how it is sampled: magnification and minification filter,
@@ -2237,6 +2322,10 @@ struct Tex {
     stamp: u32,
     keyed: bool,
     alpha: bool,
+    /// in twice the surface's columns and rows (`Game::finer_texture`)
+    finer: bool,
+    /// the surface's columns and rows
+    size: (u32, u32),
 }
 
 /// One surface may be sampled with different address modes, even in one draw.
@@ -2355,8 +2444,9 @@ struct Render {
     textures: HashMap<u32, Vec<(Upload, Tex)>>,
     /// smooths DXT1 textures beside the game (made with the first one)
     smoother: Option<Smoother>,
-    /// sources of DirectDraw blits drawn by GL (`blit`), by surface and colour key
-    blits: HashMap<(u32, Option<(u32, u32)>), Tex>,
+    /// sources of DirectDraw blits drawn by GL (`blit`), by surface, colour key and whether
+    /// a finer picture may stand for it (`blit_source`)
+    blits: HashMap<(u32, Option<(u32, u32)>, bool), Tex>,
     /// the state GL is set up for (`apply`): set again only when it changes
     applied: Option<Pipe>,
     /// texture parameters set per GL texture
@@ -3077,6 +3167,18 @@ fn rgba(info: &ddraw::Info, bottom_first: bool, key: Option<(u32, u32)>) -> Vec<
     out
 }
 
+/// Load a picture into a texture, in twice its size where the game has it so
+/// (`Game::finer_texture`): whether it had.
+fn upload_finer(gl: &glow::Context, tex: glow::Texture, px: &[u32], w: u32, h: u32) -> bool {
+    // (no game in the tests)
+    let finer = if cfg!(test) { None } else { crate::game::game().finer_texture(px, w, h) };
+    match &finer {
+        Some(px) => super::gl::upload(gl, tex, px, 2 * w, 2 * h),
+        None => super::gl::upload(gl, tex, px, w, h),
+    }
+    finer.is_some()
+}
+
 /// `rgba` into a buffer kept by the caller.
 fn rgba_into(out: &mut Vec<u32>, info: &ddraw::Info, bottom_first: bool, key: Option<(u32, u32)>) {
     let m = mem();
@@ -3670,7 +3772,7 @@ impl Render {
         self.applied = None;
         let read = self.read;
         let dr = [x0, y0, x1, y1].map(|v| v as i32);
-        self.quad(gl, tex, (part.w, part.h), dr, [0, 0, part.w as i32, part.h as i32]);
+        self.quad(gl, tex, (part.w, part.h), dr, [0, 0, part.w as i32, part.h as i32], None);
         // the texture is used again
         self.flush_batch(gl);
         self.read = read;
@@ -3715,7 +3817,7 @@ impl Render {
         if dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 {
             return;
         }
-        let tex = self.blit_source(gl, src, info, key);
+        let (tex, _) = self.blit_source(gl, src, info, key, false);
         self.flush_batch(gl);
         self.applied = None;
         let c = self.copier.get_or_insert_with(|| {
@@ -3950,12 +4052,16 @@ impl Render {
                     stamp: 0,
                     keyed: false,
                     alpha: false,
+                    finer: false,
+                    size: (info.w, info.h),
                 };
                 variants.push((kind, new));
                 &mut variants.last_mut().unwrap().1
             }
         };
         if t.stamp != info.stamp {
+            t.finer = false;
+            t.size = (info.w, info.h);
             // v = 0 is the top row, GL's t = 0 the first row
             t.alpha = if let Some(code) = code {
                 // smoothed beside the game where GL takes the blocks as they are meanwhile
@@ -3976,7 +4082,7 @@ impl Render {
                 } else {
                     rgba(&info, false, info.ckey)
                 };
-                super::gl::upload(gl, t.tex, &px, info.w, info.h);
+                t.finer = upload_finer(gl, t.tex, &px, info.w, info.h);
                 // A surface handle may have been reused after a partial compressed chain.
                 unsafe {
                     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 1000);
@@ -4030,26 +4136,30 @@ impl Render {
         self.applied = None;
     }
 
-    /// The source of a DirectDraw blit as a texture: colour-keyed texels transparent.
+    /// The source of a DirectDraw blit as a texture (colour-keyed texels transparent), and
+    /// whether it is in twice the surface's size (`Game::finer_texture`, where `finer` allows).
     fn blit_source(
         &mut self,
         gl: &glow::Context,
         src: u32,
         info: &ddraw::Info,
         key: Option<(u32, u32)>,
-    ) -> glow::Texture {
+        finer: bool,
+    ) -> (glow::Texture, bool) {
         if self
             .blits
-            .get(&(src, key))
+            .get(&(src, key, finer))
             .is_none_or(|t| t.stamp != info.stamp)
         {
             self.flush_batch(gl);
         }
-        let t = self.blits.entry((src, key)).or_insert_with(|| Tex {
+        let t = self.blits.entry((src, key, finer)).or_insert_with(|| Tex {
             tex: super::gl::texture(gl, false),
             stamp: 0,
             keyed: false,
             alpha: false,
+            finer: false,
+            size: (info.w, info.h),
         });
         if t.stamp != info.stamp {
             // only the key makes a texel transparent, not an alpha of its own
@@ -4060,11 +4170,15 @@ impl Render {
                 ..*info
             };
             let px = rgba(&opaque, false, key);
-            super::gl::upload(gl, t.tex, &px, info.w, info.h);
+            if finer {
+                t.finer = upload_finer(gl, t.tex, &px, info.w, info.h);
+            } else {
+                super::gl::upload(gl, t.tex, &px, info.w, info.h);
+            }
             t.stamp = info.stamp;
             self.params.remove(&t.tex);
         }
-        t.tex
+        (t.tex, t.finer)
     }
 
     /// Queue a blit of `src`'s rectangle `sr` to the rectangle `dr` (`blit`): a textured quad
@@ -4078,12 +4192,16 @@ impl Render {
         sr: [i32; 4],
         key: Option<(u32, u32)>,
     ) {
-        let tex = self.blit_source(gl, src, info, key);
-        self.quad(gl, tex, (info.w, info.h), dr, sr);
+        let (tex, finer) = self.blit_source(gl, src, info, key, true);
+        let k = if finer { 2 } else { 1 };
+        // (a finer one is smoothed when made smaller, too)
+        let scale = if finer { (8.0, 8.0) } else { self.scale() };
+        self.quad(gl, tex, (k * info.w, k * info.h), dr, sr.map(|v| k as i32 * v), Some(scale));
     }
 
     /// Queue the rectangle `sr` of a texture of `size` to the rectangle `dr`: its transparent
-    /// texels are not drawn.
+    /// texels are not drawn. `smooth`: as a picture of its own (`Enlarged`) with this many
+    /// framebuffer pixels per pixel; not for pixels of the target itself.
     fn quad(
         &mut self,
         gl: &glow::Context,
@@ -4091,6 +4209,7 @@ impl Render {
         size: (u32, u32),
         dr: [i32; 4],
         sr: [i32; 4],
+        smooth: Option<(f32, f32)>,
     ) {
         let sampler = Sampler {
             tex,
@@ -4102,13 +4221,14 @@ impl Render {
                 1,
             ],
         };
-        let pipe = Pipe {
+        let mut pipe = Pipe {
             mode: glow::TRIANGLES,
             samplers: [Some(sampler), None, None],
             cut: Cut::Hard,
             fs: Fs {
                 covered: 0,
                 finer: 0.0,
+                enlarged: 0,
                 size: self.span(),
                 bump: 0,
                 bump_uv: [0, 0],
@@ -4152,7 +4272,7 @@ impl Render {
             diffuse: !0,
             specular: 0,
         };
-        let quad = [
+        let mut quad = [
             v(x0, y0, u0, v0),
             v(x1, y0, u1, v0),
             v(x0, y1, u0, v1),
@@ -4160,6 +4280,12 @@ impl Render {
             v(x1, y1, u1, v1),
             v(x0, y1, u0, v1),
         ];
+        let texels = smooth.and_then(|scale| enlarged_texels(&quad, size, scale));
+        if let Some(texels) = texels {
+            pipe.fs.enlarged = 3;
+            Enlarged { kind: 3, texels }.put(&mut quad);
+            pipe.blend = Some((glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA));
+        }
         self.queue(gl, pipe, &quad);
     }
 
@@ -4224,9 +4350,53 @@ impl Render {
     }
 
     /// Queue a draw: it joins the waiting ones when its state is theirs.
-    fn draw(&mut self, gl: &glow::Context, st: &State, mode: u32, verts: &[Vertex]) {
-        let pipe = self.pipe(gl, st, mode);
+    fn draw(&mut self, gl: &glow::Context, st: &State, mode: u32, verts: &mut [Vertex]) {
+        let mut pipe = self.pipe(gl, st, mode);
+        let enlarged = self.enlarged(st, &pipe, verts);
+        if enlarged.kind != 0 {
+            pipe.fs.enlarged = enlarged.kind;
+            enlarged.put(verts);
+        }
         self.queue(gl, pipe, verts);
+    }
+
+    /// Framebuffer pixels per pixel of the game.
+    fn scale(&self) -> (f32, f32) {
+        let columns = self.size.0.max(1) as f64 * self.wide;
+        ((self.phys.0 as f64 / columns) as f32, self.phys.1 as f32 / self.size.1.max(1) as f32)
+    }
+
+    /// Whether and how a draw is one of the 2D rectangles that are smoothed: one texture, texel
+    /// by texel (no filter), without depth.
+    fn enlarged(&self, st: &State, pipe: &Pipe, verts: &[Vertex]) -> Enlarged {
+        let filtered = st.tss[0][TSS_MAGFILTER] >= 2;
+        if verts.len() != 6 || pipe.depth.is_some() || filtered || pipe.fs.textured != [1, 0] {
+            return Enlarged::default();
+        }
+        // (the texture `pipe` has just looked up; its size without asking DirectDraw)
+        let tex = pipe.samplers[0].map(|s| s.tex);
+        let of = self.textures.get(&st.tex[0]);
+        let Some((_, t)) = of.and_then(|v| v.iter().find(|(_, t)| Some(t.tex) == tex)) else {
+            return Enlarged::default();
+        };
+        let texels = if t.finer {
+            // (smoothed when made smaller, too)
+            enlarged_texels(verts, t.size, (4.0, 4.0))
+                .map(|[x0, y0, x1, y1]| [2 * x0, 2 * y0, 2 * x1 + 1, 2 * y1 + 1])
+        } else {
+            enlarged_texels(verts, t.size, self.scale())
+        };
+        let Some(texels) = texels else {
+            return Enlarged::default();
+        };
+        let kind = if pipe.blend.is_some_and(|b| b.0 == glow::SRC_ALPHA) {
+            3
+        } else if pipe.fs.keyed[0] != 0 || pipe.fs.alpha_func != 8 {
+            2
+        } else {
+            1
+        };
+        Enlarged { kind, texels }
     }
 
     /// The state a draw of primitives `mode` gets from the device's state.
@@ -4340,6 +4510,7 @@ impl Render {
                 f(RS_FOGTABLEDENSITY),
             ],
             covered: (cut == Cut::Covered) as i32,
+            enlarged: 0,
             // n samples lie 1 / sqrt(n) of a pixel apart: that much finer a mipmap
             finer: if cut == Cut::Sampled {
                 -0.5 * (self.samples as f32).log2()
@@ -4465,6 +4636,7 @@ impl Render {
                 gl.uniform_3_f32_slice(loc_of!(loc, "fog_table"), &fs.fog_table);
                 gl.uniform_1_i32(loc_of!(loc, "covered"), fs.covered);
                 gl.uniform_1_f32(loc_of!(loc, "finer"), fs.finer);
+                gl.uniform_1_i32(loc_of!(loc, "enlarged"), fs.enlarged);
             }
             match pipe.blend {
                 Some((s, d)) => {
@@ -5082,6 +5254,69 @@ mod tests {
         s.fill(target, None, 0);
         s.blt(target, None, art, None, false);
         assert_eq!(s.pixels(target), noise);
+        free(p);
+    }
+
+    /// Which draws are enlarged 2D rectangles, and what they show.
+    #[test]
+    fn enlarged_rectangles() {
+        let quad = |x: [f32; 2], y: [f32; 2], u: [f32; 2], v: [f32; 2]| {
+            [(0, 0), (1, 0), (0, 1), (1, 0), (1, 1), (0, 1)].map(|(i, j)| Vertex {
+                pos: [x[i], y[j], 1.0, 1.0],
+                uv: [[u[i], v[j]], [0.0; 2]],
+                diffuse: !0,
+                specular: 0,
+            })
+        };
+        let q = quad([10.0, 34.0], [5.0, 29.0], [0.0, 0.75], [0.25, 1.0]);
+        assert_eq!(enlarged_texels(&q, (32, 32), (3.0, 3.0)), Some([0, 8, 23, 31]));
+        assert_eq!(enlarged_texels(&q, (32, 32), (1.0, 1.0)), None, "texel by pixel");
+        let mirrored = quad([10.0, 34.0], [5.0, 29.0], [0.75, 0.0], [0.25, 1.0]);
+        assert_eq!(enlarged_texels(&mirrored, (32, 32), (3.0, 3.0)), Some([0, 8, 23, 31]));
+        let repeated = quad([10.0, 74.0], [5.0, 29.0], [0.0, 2.0], [0.25, 1.0]);
+        assert_eq!(enlarged_texels(&repeated, (32, 32), (3.0, 3.0)), None);
+        let mut turned = q;
+        turned[0].pos[0] += 1.0;
+        assert_eq!(enlarged_texels(&turned, (32, 32), (3.0, 3.0)), None);
+        assert_eq!(enlarged_texels(&q[..3], (32, 32), (3.0, 3.0)), None);
+    }
+
+    /// A blitted icon in a finer framebuffer: no squares, the colour of a transparent texel
+    /// nowhere, its inside as it was.
+    #[cfg(windows)]
+    #[test]
+    fn an_enlarged_icon_is_smooth() {
+        const K: i32 = 3;
+        let _guard = lock(&DEVICE_TEST);
+        let mut call = caller();
+        if !gl::make() {
+            return;
+        }
+        let p = alloc(0x400);
+        let target = surface(&mut call, p, (W, H), ddraw::RGB565);
+        let mut s = Scene::new(&mut call, target, p);
+        s.view = ((W * K) as u32, (H * K) as u32);
+        // a white triangle on the key colour, magenta
+        let icon = surface(&mut s.call, p, (16, 16), ddraw::RGB565);
+        s.lock(icon, None, |a, pitch| {
+            for (x, y) in (0..16u32).flat_map(|y| (0..16u32).map(move |x| (x, y))) {
+                mem().wr16(a + y * pitch + 2 * x, if x <= y { 0xffff } else { 0xf81f });
+            }
+        });
+        s.draw([0, 0, W, H], 0xff00_0000);
+        let info = ddraw::info(icon).unwrap();
+        assert!(info.w == 16);
+        assert!(blit(target, icon, [8, 8, 24, 24], [0, 0, 16, 16], Some((0xf81f, 0xf81f))));
+        let px = framebuffer();
+        let at = |x: i32, y: i32| px[((H * K - 1 - y) * W * K + x) as usize] & 0xff_ffff;
+        assert!(px.iter().all(|&c| {
+            let [r, g, b, _] = c.to_le_bytes();
+            r.abs_diff(g) <= 2 && r.abs_diff(b) <= 2
+        }), "no key colour at the edge");
+        assert_eq!(at(8 * K + 6, 20 * K), 0xff_ffff, "inside");
+        assert_eq!(at(22 * K, 9 * K), 0, "outside");
+        let between = px.iter().filter(|&&c| !matches!(c & 0xff_ffff, 0 | 0xff_ffff)).count();
+        assert!(between > 40, "{between} pixels between");
         free(p);
     }
 

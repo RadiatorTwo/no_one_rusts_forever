@@ -1713,6 +1713,25 @@ static KM: Mutex<KmState> = Mutex::new(KmState {
 /// Room in each device's buffer (more events than that are dropped, oldest first).
 const BUFFER: usize = 256;
 
+/// Mouse motion of the same millisecond becomes one event, up to the last one that is no motion
+/// (a button stays between what came before and after it). `motion`: the offsets of x and y;
+/// `event`: offset, data, time. False: there is none to add it to.
+/// A mouse with 8000 reports a second filled the buffer within 16 ms: at 30 pictures a second
+/// more than half of a turn was lost.
+fn add_motion(
+    q: &mut std::collections::VecDeque<[u32; 4]>,
+    motion: [Option<u32>; 2],
+    [ofs, data, time]: [u32; 3],
+    absolute: bool,
+) -> bool {
+    let same = |e: &&mut [u32; 4]| e[2] == time && motion.contains(&Some(e[0]));
+    let Some(e) = q.iter_mut().rev().take_while(same).find(|e| e[0] == ofs) else {
+        return false;
+    };
+    e[1] = if absolute { data } else { e[1].wrapping_add(data) };
+    true
+}
+
 fn km_push(s: &mut KmState, kind: usize, ofs: u32, data: u32) {
     // the clock of GetTickCount and timeGetTime: games compare the two
     let time = super::kernel32::guest_ms();
@@ -1733,6 +1752,17 @@ fn km_push(s: &mut KmState, kind: usize, ofs: u32, data: u32) {
                 None => continue,
             },
         };
+        let place = |native: u32| match s.formats.get(d) {
+            None => Some(native),
+            Some(f) => f.map.iter().find(|(from, _)| *from == native).map(|m| m.1),
+        };
+        let motion = [place(0), place(4)];
+        if kind == MOUSE && motion.contains(&Some(ofs)) {
+            let absolute = s.formats.get(d).is_some_and(|f| f.absolute);
+            if add_motion(q, motion, [ofs, data, time], absolute) {
+                continue;
+            }
+        }
         if q.len() >= BUFFER {
             q.pop_front();
         }
@@ -2403,6 +2433,28 @@ mod tests {
         }
     }
 
+    /// A frame's motion of a fast mouse is two events, whatever its rate; a click keeps its place.
+    #[test]
+    fn motion_of_the_same_moment_is_one_event() {
+        let mut q = std::collections::VecDeque::new();
+        let mut push = |ofs: u32, data: i32, time: u32| {
+            let xy = [Some(0), Some(4)];
+            if ofs >= 8 || !add_motion(&mut q, xy, [ofs, data as u32, time], false) {
+                q.push_back([ofs, data as u32, time, 0]);
+            }
+        };
+        for _ in 0..500 {
+            push(0, 3, 7);
+            push(4, -1, 7);
+        }
+        push(12, 0x80, 7);
+        push(0, 1, 7);
+        push(0, 1, 8);
+        let events: Vec<_> = q.iter().map(|e| (e[0], e[1] as i32, e[2])).collect();
+        let wanted = [(0, 1500, 7), (4, -500, 7), (12, 0x80, 7), (0, 1, 7), (0, 1, 8)];
+        assert_eq!(events, wanted);
+    }
+
     #[test]
     fn absolute_mouse_counts_persist_and_relative_counts_are_consumed() {
         with_device(MOUSE, |c, stack, f| {
@@ -2417,8 +2469,14 @@ mod tests {
                 motion(9, 0);
                 motion(-3, 0);
                 let expected = if mode == DIDF_ABSAXIS { start.wrapping_add(6) } else { 6 };
-                let last = KM.lock().unwrap().events[&arg(c, 0)].1[1];
-                assert_eq!(last[1], if mode == DIDF_ABSAXIS { expected } else { (-3i32) as u32 });
+                // (one event or two: `add_motion`)
+                let events = KM.lock().unwrap().events[&arg(c, 0)].1.clone();
+                let told = if mode == DIDF_ABSAXIS {
+                    events.back().unwrap()[1]
+                } else {
+                    events.iter().fold(0, |sum: u32, e| sum.wrapping_add(e[1]))
+                };
+                assert_eq!(told, expected);
                 m.wr32(stack + 8, 8);
                 m.wr32(stack + 12, out);
                 assert_eq!(km_read_state(c), DI_OK);

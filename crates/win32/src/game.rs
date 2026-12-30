@@ -235,6 +235,13 @@ pub trait Game: Sync {
         false
     }
 
+    /// Direct3D: the same picture as this uncompressed texture (RGBA words, `w` x `h`) in twice
+    /// as many columns and rows, where the game has one (No One Lives Forever: the HUD's icons,
+    /// which it draws in half the size it has them in). Asked whenever a texture's pixels change.
+    fn finer_texture(&self, _px: &[u32], _w: u32, _h: u32) -> Option<Vec<u32>> {
+        None
+    }
+
     /// Direct3D: how far left of and above a pixel's middle the game puts the corners of what
     /// it draws with pre-transformed vertices, in pixels. Direct3D 7 has a pixel's middle at
     /// whole numbers; a game that draws its 2D from just before one middle to just before

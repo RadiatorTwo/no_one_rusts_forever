@@ -103,6 +103,7 @@ const CLIENT_UPDATE: Us = Us(0x5107_2f80);
 fn client_update(c: &mut Cpu) {
     follow_window(c);
     call_original(c, CLIENT_UPDATE.at());
+    crate::motion::log();
 }
 
 /// How long a new shape of the window has to last (it is dragged) before the renderer starts
