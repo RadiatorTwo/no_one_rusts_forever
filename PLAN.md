@@ -235,7 +235,7 @@ lost; a new EXE compiles 15 to 30 s first, which a time limit must allow for.
   - The cache of compiled code was valid for one set of hooks only, without saying so: a
     switch that hooks one function more (`--check-hooks`) read the other's file and stopped
     with "DuplicateDefinition". The hooks are part of its key now (`jit::with_hooks`).
-    **For recomp_kit too** (ask the user).
+    In recomp_kit too (pushed 2026-12-30).
 - **Done:** in a run under 24 bits to nearest an x87 value is a float wherever it can be (a
   float loaded, a result, fld1/fldz, a 16-bit fild, fchs/fabs of one): an operation on two of
   them is the F32 operation and four instructions on its bits (a normal float above FLT_MIN,
@@ -247,8 +247,8 @@ lost; a new EXE compiles 15 to 30 s first, which a time limit must allow for.
   (the plain double version 8.0). With the hooks: 475 and 478 -> 509, 527 and 520 pictures
   a second. `--check-hooks` with it: 540 000 calls, 0 different (the game's three functions
   run through this code there), and the picture is right (a screenshot in the yard).
-  Not measured: how often game code leaves to the careful version. **For recomp_kit too**
-  (ask the user).
+  Not measured: how often game code leaves to the careful version. In recomp_kit too
+  (pushed 2026-12-30).
 - All states once more on a quiet machine (the runs above were taken while other builds ran:
   only pairs taken in turns compare): start of the day 294, with lookup, smoother and the
   first x87 change 378, with the hooks 475 and 478, with the float operations 509 to 527.
