@@ -314,6 +314,15 @@ pub struct Lifter<'a, 'f> {
     /// x87 arithmetic is the double rounded to a float when that is the FPU's result (`floats`),
     /// without reading the control word for each operation; else the general way
     near24: bool,
+    /// while lifting the careful version of a run under 24 bits to nearest: where an
+    /// operation of the `near24` version is not the float operation (`x87::arith24`), the run
+    /// goes on here, from that instruction: the registers in `Cpu::st`, every operation
+    /// `rt_fpu_round`
+    slow24: bool,
+    /// the careful version's blocks by instruction, those the `near24` version leaves to
+    leaves: HashMap<u32, Block>,
+    /// the instruction being lifted
+    at: u32,
     /// the flags live after each instruction (`flag_liveness`; `ALL_FLAGS` where unknown)
     live: HashMap<u32, u8>,
     /// the current instruction's: a flag no later instruction reads is not computed
@@ -415,6 +424,9 @@ impl<'a, 'f> Lifter<'a, 'f> {
             rz: None,
             usual87: false,
             near24: false,
+            slow24: false,
+            leaves: HashMap::new(),
+            at: 0,
             live: HashMap::new(),
             out: ALL_FLAGS,
             hooked: None,
@@ -1346,6 +1358,33 @@ impl<'a, 'f> Lifter<'a, 'f> {
                 "a version's run ends with the cache written back"
             );
             self.blocks.extend(kept);
+            // its careful version, from the first instruction the one above leaves at: the
+            // registers in `Cpu::st`, each instruction a block to come to
+            let leaves = std::mem::take(&mut self.leaves);
+            if let Some(first) = run.iter().position(|a| leaves.contains_key(a)) {
+                let cached = std::mem::replace(&mut self.xc.enabled, false);
+                (self.near24, self.slow24) = (true, true);
+                let kept: Vec<(u32, Block)> = run[first..]
+                    .iter()
+                    .map(|&a| {
+                        let blk = leaves.get(&a).copied().unwrap_or_else(|| {
+                            let blk = self.b.create_block();
+                            self.b.set_cold_block(blk);
+                            blk
+                        });
+                        (a, self.blocks.insert(a, blk).unwrap())
+                    })
+                    .collect();
+                for &a in &run[first..] {
+                    let blk = self.blocks[&a];
+                    self.b.switch_to_block(blk);
+                    self.emit(&code.at(a).unwrap());
+                }
+                assert!(!self.near24, "a version's run ends with the cache written back");
+                self.slow24 = false;
+                self.xc.enabled = cached;
+                self.blocks.extend(kept);
+            }
             self.b.switch_to_block(rest);
         }
         if crate::config::env("NO_USUAL87").is_none() {
@@ -1398,6 +1437,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
     /// One instruction, continuing at the next unless it ends its block.
     fn emit(&mut self, i: &Instruction) {
         self.out = self.live.get(&i.ip32()).copied().unwrap_or(ALL_FLAGS);
+        self.at = i.ip32();
         // the guest instruction of the code made from here (`jit::guest_at`: profiles by
         // instruction)
         self.b

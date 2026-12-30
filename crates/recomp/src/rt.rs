@@ -280,8 +280,8 @@ pub struct Dispatch {
     /// the same by address - `dense_base` (0: none): a lookup is one load
     pub dense: Vec<usize>,
     pub dense_base: u32,
-    /// `table`'s first function beyond `dense` (a DLL's)
-    pub far: usize,
+    /// `table`'s functions beyond `dense` (the DLLs')
+    pub far: Far,
     pub foreign_stub: usize,
     pub enter: extern "C" fn(*mut Cpu, *const u8),
     /// hooked functions (sorted): the host function and the recompiled original
@@ -293,6 +293,65 @@ pub struct Dispatch {
 pub type Hook = fn(&mut Cpu);
 
 pub static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
+
+/// Functions by guest address where no dense table reaches (a game's DLLs lie far above its
+/// EXE): open addressing, at most half full, so a lookup is a multiplication and mostly one
+/// load. (A binary search over the DLLs' 20 000 functions was 9 % of NOLF's game thread: its
+/// renderer and game code are DLLs, called through pointers.)
+pub struct Far {
+    /// (address, function); a function of 0 marks a free slot
+    slots: Vec<(u32, usize)>,
+    shift: u32,
+    /// the lowest and highest address held (`lo > hi`: none)
+    lo: u32,
+    hi: u32,
+}
+
+impl Far {
+    pub fn new(fns: &[(u32, usize)]) -> Far {
+        let bits = (fns.len() * 2).next_power_of_two().trailing_zeros().max(4);
+        let mut far = Far {
+            slots: vec![(0, 0); 1 << bits],
+            shift: 32 - bits,
+            lo: fns.iter().map(|f| f.0).min().unwrap_or(1),
+            hi: fns.iter().map(|f| f.0).max().unwrap_or(0),
+        };
+        for &(a, p) in fns {
+            assert!(p != 0, "a function at address 0");
+            let mut k = far.slot(a);
+            while far.slots[k].1 != 0 {
+                k = (k + 1) & (far.slots.len() - 1);
+            }
+            far.slots[k] = (a, p);
+        }
+        far
+    }
+
+    fn slot(&self, addr: u32) -> usize {
+        (addr.wrapping_mul(0x9e37_79b1) >> self.shift) as usize
+    }
+
+    /// The function at `addr`, if there is one.
+    #[inline]
+    pub fn get(&self, addr: u32) -> Option<usize> {
+        // the imports' thunks (Glide's 1.2 million calls a second come through pointers) lie
+        // between the EXE's functions and a DLL's, or above them all: no probe
+        if addr < self.lo || addr > self.hi {
+            return None;
+        }
+        let mut k = self.slot(addr);
+        loop {
+            let (a, p) = self.slots[k];
+            if p == 0 {
+                return None;
+            }
+            if a == addr {
+                return Some(p);
+            }
+            k = (k + 1) & (self.slots.len() - 1);
+        }
+    }
+}
 
 fn die(msg: String) -> ! {
     eprintln!("{msg}");
@@ -328,18 +387,9 @@ pub extern "C" fn rt_lookup(cpu: *mut Cpu, addr: u32) -> *const u8 {
             return p as *const u8;
         }
     }
-    // the imports' thunks (Glide's 1.2 million calls a second come through pointers) lie
-    // between the EXE's functions and a DLL's, or above them all: no search
-    let far = &d.table[d.far..];
-    let found = if far.first().is_none_or(|f| addr < f.0) || far.last().is_some_and(|l| addr > l.0)
-    {
-        Err(0)
-    } else {
-        far.binary_search_by_key(&addr, |e| e.0)
-    };
-    match found {
-        Ok(k) => far[k].1 as *const u8,
-        Err(_) => {
+    match d.far.get(addr) {
+        Some(p) => p as *const u8,
+        None => {
             unsafe { (*cpu).foreign = addr };
             d.foreign_stub as *const u8
         }
@@ -1094,5 +1144,35 @@ fn floor24(s: f64, err: i32) -> f64 {
         floor(s.next_down())
     } else {
         floor(s)
+    }
+}
+
+#[cfg(test)]
+mod far_tests {
+    use super::Far;
+
+    #[test]
+    fn far_finds_every_function_and_nothing_else() {
+        // three DLLs' worth of functions, 16 bytes apart as compilers place them
+        let fns: Vec<(u32, usize)> = [0x5010_0000u32, 0x5100_0000, 0x5200_0000]
+            .iter()
+            .flat_map(|&base| (0..7000u32).map(move |k| (base + k * 16, (base + k) as usize)))
+            .collect();
+        let far = Far::new(&fns);
+        for &(a, p) in &fns {
+            assert_eq!(far.get(a), Some(p), "{a:#x}");
+            assert_eq!(far.get(a + 1), None, "{:#x}", a + 1);
+        }
+        // below, between and above them (the imports' thunks)
+        for a in [0, 0x40_1000, 0x5010_0000 - 4, 0x5080_0000, 0x7e00_0000, u32::MAX] {
+            assert_eq!(far.get(a), None, "{a:#x}");
+        }
+    }
+
+    #[test]
+    fn far_without_functions_finds_nothing() {
+        let far = Far::new(&[]);
+        assert_eq!(far.get(0), None);
+        assert_eq!(far.get(0x5010_0000), None);
     }
 }

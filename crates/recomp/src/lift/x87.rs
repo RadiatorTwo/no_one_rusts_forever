@@ -161,14 +161,7 @@ struct Mode {
 impl Lifter<'_, '_> {
     /// Write the cached registers back to `Cpu::st` and forget them.
     pub(super) fn x87_settle(&mut self) {
-        let d = self.xc.d;
-        for r in 0..8i64 {
-            if let Some((v, true)) = self.xc.vals[r as usize] {
-                // place r is ST((r - d) & 7) now
-                let p = self.slot(((r - d) & 7) as u32);
-                self.b.ins().store(mf(), v, p, offset_of!(Cpu, st) as i32);
-            }
-        }
+        self.x87_write_back();
         self.xc.vals = [None; 8];
         self.xc.d = 0;
         self.xc.base = None;
@@ -178,6 +171,21 @@ impl Lifter<'_, '_> {
         if let Some(old) = self.rz.take() {
             self.b.ins().call(self.refs.mxcsr_set, &[old]);
         }
+    }
+
+    /// Write the cached registers back to `Cpu::st` and keep them: on a side way that leaves
+    /// the run's version (`leave24`), the main way goes on with the cache as it is.
+    fn x87_write_back(&mut self) {
+        let (d, base) = (self.xc.d, self.xc.base);
+        for r in 0..8i64 {
+            if let Some((v, true)) = self.xc.vals[r as usize] {
+                // place r is ST((r - d) & 7) now
+                let p = self.slot(((r - d) & 7) as u32);
+                self.b.ins().store(mf(), v, p, offset_of!(Cpu, st) as i32);
+            }
+        }
+        // (TOP read on a side way is not there on the main one)
+        self.xc.base = base;
     }
 
     /// The control word's tests for the arithmetic, from the variables `set_fcw` made.
@@ -373,7 +381,13 @@ impl Lifter<'_, '_> {
             MemorySize::Int16 => {
                 let v = self.load(a, 2);
                 let v = self.b.ins().sextend(I32, v);
-                self.b.ins().fcvt_from_sint(F64, v)
+                if self.near24 {
+                    // 16 bits are a float's value: the float for `floats32`
+                    let f = self.b.ins().fcvt_from_sint(F32, v);
+                    self.b.ins().fpromote(F64, f)
+                } else {
+                    self.b.ins().fcvt_from_sint(F64, v)
+                }
             }
             MemorySize::Int32 => {
                 let v = self.load(a, 4);
@@ -474,11 +488,14 @@ impl Lifter<'_, '_> {
         if self.usual87 {
             return fast;
         }
-        let md = if self.near24 {
-            self.mode_near24()
-        } else {
-            self.mode()
-        };
+        if self.near24 && matches!(op, FpuOp::Round) {
+            // a store to nearest: the SSE's conversion is the FPU's, for every double
+            return fast;
+        }
+        if self.near24 {
+            return self.arith24(op, x, y, fast);
+        }
+        let md = self.mode();
         let (cw, usual) = (md.cw, md.usual);
         let (slow, edge, call_blk, done) = (
             self.b.create_block(),
@@ -490,9 +507,7 @@ impl Lifter<'_, '_> {
         // the rare ways at the function's end: the common ones stay close together
         self.b.set_cold_block(edge);
         self.b.set_cold_block(call_blk);
-        if self.near24 {
-            self.b.ins().jump(slow, &[]);
-        } else if matches!(op, FpuOp::Round) {
+        if matches!(op, FpuOp::Round) {
             self.b.ins().brif(usual, done, &[fast.into()], slow, &[]);
         } else {
             // 53 or 64 bits truncating: before the 24-bit ways
@@ -511,7 +526,7 @@ impl Lifter<'_, '_> {
             let ok = self.is_float(x);
             self.b.ins().brif(ok, done, &[x.into()], between, &[]);
         } else {
-            let (ok, r) = self.floats(op, x, y, fast, md.near);
+            let (ok, r, _, _) = self.floats(op, x, y, fast, Some(md.near), (true, true));
             self.b.ins().brif(ok, done, &[r.into()], between, &[]);
         }
         self.b.switch_to_block(between);
@@ -527,6 +542,161 @@ impl Lifter<'_, '_> {
         self.b.ins().jump(done, &[r.into()]);
         self.b.switch_to_block(done);
         self.b.block_params(done)[0]
+    }
+
+    /// x op y in a run's version for 24 bits to nearest (`Lifter::near24`); `fast` is the
+    /// double operation. The x87 values there are floats promoted wherever they can be (a
+    /// float loaded, a result, a constant, a 16-bit integer), and an operation on two of them
+    /// is the float operation and a test of its result (`floats32`), nothing converted or
+    /// rounded and no other way joining: where the float operation is not the FPU's (a result
+    /// outside a float's normal numbers), the run goes on in its careful version, from this
+    /// instruction (`leave24`). With an operand that is no float promoted (a double loaded, a
+    /// register from before the run) it is the double operation rounded (`floats`,
+    /// `round24_between`, `round24`, `rt_fpu_round`), the result a float again.
+    fn arith24(&mut self, op: FpuOp, x: Value, y: Value, fast: Value) -> Value {
+        let md = self.mode_near24();
+        if self.slow24 {
+            let o = self.iconst(I32, op as i64);
+            let call = self.b.ins().call(self.refs.fpu_round, &[o, x, y, md.cw]);
+            return self.b.inst_results(call)[0];
+        }
+        let (zero_blk, leave, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.set_cold_block(zero_blk);
+        self.b.set_cold_block(leave);
+        let sqrt = matches!(op, FpuOp::Sqrt);
+        let (xf, yf) = (self.promoted(x), self.promoted(y));
+        let r32 = if let (Some(xf), Some(yf)) = (xf, yf) {
+            let (ok, r32, zero) = self.floats32(op, xf, yf);
+            self.b.ins().brif(ok, done, &[], zero_blk, &[]);
+            self.b.switch_to_block(zero_blk);
+            self.b.ins().brif(zero, done, &[], leave, &[]);
+            r32
+        } else {
+            let (zero_done, between, edge, call_blk, slow_done, slow_zero, slow_back) = (
+                self.b.create_block(),
+                self.b.create_block(),
+                self.b.create_block(),
+                self.b.create_block(),
+                self.b.create_block(),
+                self.b.create_block(),
+                self.b.create_block(),
+            );
+            for cold in [zero_done, edge, call_blk, slow_zero, slow_back] {
+                self.b.set_cold_block(cold);
+            }
+            self.b.append_block_param(slow_done, F64);
+            self.b.append_block_param(done, F32);
+            // (an operand that is a float promoted has its 24 bits)
+            let test = (xf.is_none(), yf.is_none() && !sqrt);
+            let (ok, _, r32, zero) = self.floats(op, x, y, fast, None, test);
+            self.b.ins().brif(ok, done, &[r32.into()], zero_blk, &[]);
+            // (by blocks of their own: a block Cranelift puts on the way from a branch to
+            // `done` would lie in the usual way)
+            self.b.switch_to_block(zero_blk);
+            self.b.ins().brif(zero, zero_done, &[], between, &[]);
+            self.b.switch_to_block(zero_done);
+            self.b.ins().jump(done, &[r32.into()]);
+            self.b.switch_to_block(between);
+            let (ok, r) = self.round24_between(op, x, y, fast, md);
+            self.b.ins().brif(ok, slow_done, &[r.into()], edge, &[]);
+            self.b.switch_to_block(edge);
+            let (ok, r) = self.round24(op, x, y, fast, md.cw);
+            self.b.ins().brif(ok, slow_done, &[r.into()], call_blk, &[]);
+            self.b.switch_to_block(call_blk);
+            let o = self.iconst(I32, op as i64);
+            let call = self.b.ins().call(self.refs.fpu_round, &[o, x, y, md.cw]);
+            let r = self.b.inst_results(call)[0];
+            self.b.ins().jump(slow_done, &[r.into()]);
+            // the result, of 24 bits, as a float: itself if it is a float's normal number
+            // above the smallest (which a smaller result becomes too) or zero
+            self.b.switch_to_block(slow_done);
+            let r = self.b.block_params(slow_done)[0];
+            let f = self.b.ins().fdemote(F32, r);
+            let (ok, _) = self.normal32(f);
+            self.b.ins().brif(ok, done, &[f.into()], slow_zero, &[]);
+            self.b.switch_to_block(slow_zero);
+            let fzero = self.b.ins().f64const(0.0);
+            let zero = self.b.ins().fcmp(FloatCC::Equal, r, fzero);
+            self.b.ins().brif(zero, slow_back, &[], leave, &[]);
+            self.b.switch_to_block(slow_back);
+            self.b.ins().jump(done, &[f.into()]);
+            self.b.block_params(done)[0]
+        };
+        self.b.switch_to_block(leave);
+        self.leave24();
+        self.b.switch_to_block(done);
+        self.b.ins().fpromote(F64, r32)
+    }
+
+    /// Leave a run's version for 24 bits to nearest at the current instruction, nothing of
+    /// it done yet: the cached registers written back, on in the run's careful version
+    /// (`Lifter::slow24`), which does this instruction again, its own way.
+    fn leave24(&mut self) {
+        self.x87_write_back();
+        let to = match self.leaves.get(&self.at) {
+            Some(&b) => b,
+            None => {
+                let b = self.b.create_block();
+                self.b.set_cold_block(b);
+                self.leaves.insert(self.at, b);
+                b
+            }
+        };
+        self.b.ins().jump(to, &[]);
+    }
+
+    /// Is the float a normal number above the smallest one, and is it zero? Its bits without
+    /// the sign (shifted out), in one range: four instructions.
+    fn normal32(&mut self, f: Value) -> (Value, Value) {
+        const ABOVE_SMALLEST: i64 = 2 * 0x0080_0001;
+        const INFINITE: i64 = 2 * 0x7f80_0000;
+        let bits = self.b.ins().bitcast(I32, mf(), f);
+        let mag = self.b.ins().ishl_imm_u(bits, 1);
+        let from_lo = self.b.ins().iadd_imm_s(mag, -ABOVE_SMALLEST);
+        let ok =
+            self.b
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThan, from_lo, INFINITE - ABOVE_SMALLEST);
+        let zero = self.b.ins().icmp_imm_u(IntCC::Equal, mag, 0);
+        (ok, zero)
+    }
+
+    /// x op y with 24 bits to nearest on floats: the float operation gives the FPU's result
+    /// if its result is a normal float above the smallest one (the smallest normal may be a
+    /// result rounded up from below it, where a float has fewer bits than the FPU), or an
+    /// exact zero. (done, the result, whether it is an exact zero.) One operation is the
+    /// SSE's and four instructions on its bits.
+    fn floats32(&mut self, op: FpuOp, x: Value, y: Value) -> (Value, Value, Value) {
+        let r32 = match op {
+            FpuOp::Add => self.b.ins().fadd(x, y),
+            FpuOp::Sub => self.b.ins().fsub(x, y),
+            FpuOp::Mul => self.b.ins().fmul(x, y),
+            FpuOp::Div => self.b.ins().fdiv(x, y),
+            FpuOp::Sqrt => self.b.ins().sqrt(x),
+            FpuOp::Round => unreachable!("a store to nearest is fdemote"),
+        };
+        let (ok, zero) = self.normal32(r32);
+        // an exact zero: a sum or a root is only zero exactly, a product or a quotient
+        // unless it came out below the floats' range (see `floats`)
+        let fzero = self.b.ins().f32const(0.0);
+        let zero = match op {
+            FpuOp::Mul => {
+                let xz = self.b.ins().fcmp(FloatCC::Equal, x, fzero);
+                let yz = self.b.ins().fcmp(FloatCC::Equal, y, fzero);
+                let either = self.b.ins().bor(xz, yz);
+                self.b.ins().band(zero, either)
+            }
+            FpuOp::Div => {
+                let xz = self.b.ins().fcmp(FloatCC::Equal, x, fzero);
+                self.b.ins().band(zero, xz)
+            }
+            _ => zero,
+        };
+        (ok, r32, zero)
     }
 
     /// x op y with 53 bits truncating, from s (the double nearest the exact result): s, or the
@@ -606,48 +776,73 @@ impl Lifter<'_, '_> {
     /// renderer's numbers mostly are): the double `fast` rounded to a float is the FPU's
     /// result (rounding twice, to 53 bits and then to 24, is right for + - * / and sqrt of
     /// 24-bit numbers: 53 >= 2 * 24 + 2), if the result is a float's normal number (the FPU
-    /// keeps its wider exponent). (done, the result.) The general way (`round24_between`)
-    /// took ~60 instructions an operation; Motorhead's renderer runs under 0x07f.
+    /// keeps its wider exponent). (done, the result, it as a float, whether it is an exact
+    /// zero.) The general way (`round24_between`) took ~60 instructions an operation;
+    /// Motorhead's renderer runs under 0x07f.
     fn floats(
         &mut self,
         op: FpuOp,
         x: Value,
         y: Value,
         fast: Value,
-        near: Value,
-    ) -> (Value, Value) {
+        near: Option<Value>,
+        test: (bool, bool),
+    ) -> (Value, Value, Value, Value) {
         const LOW: i64 = (1 << 29) - 1;
-        let xb = self.b.ins().bitcast(I64, mf(), x);
-        let low = self.b.ins().band_imm_u(xb, LOW);
-        let low = if matches!(op, FpuOp::Sqrt) {
-            low
-        } else {
-            let yb = self.b.ins().bitcast(I64, mf(), y);
-            let yl = self.b.ins().band_imm_u(yb, LOW);
-            self.b.ins().bor(low, yl)
-        };
-        let floats = self.b.ins().icmp_imm_u(IntCC::Equal, low, 0);
         let r32 = self.b.ins().fdemote(F32, fast);
         let r = self.b.ins().fpromote(F64, r32);
         // the exact result at least a float's smallest normal (below it a float has fewer
-        // bits than the FPU) and the float finite (not rounded up beyond the largest)
+        // bits than the FPU) and below the middle between the largest float and 2^128 (from
+        // there on a float is infinite, the FPU's number not): one test of the double
+        const SMALLEST: i64 = 0x3810_0000_0000_0000;
+        const BEYOND: i64 = 0x47ef_ffff_f000_0000;
         let bits = self.b.ins().bitcast(I64, mf(), fast);
         let mag = self.b.ins().band_imm_u(bits, i64::MAX);
-        let normal = self.b.ins().icmp_imm_u(
-            IntCC::UnsignedGreaterThanOrEqual,
-            mag,
-            0x3810_0000_0000_0000,
-        );
-        let rb = self.b.ins().bitcast(I32, mf(), r32);
-        let rmag = self.b.ins().band_imm_u(rb, 0x7fff_ffff);
-        let finite = self
+        let from_lo = self.b.ins().iadd_imm_s(mag, -SMALLEST);
+        let mut ok = self
             .b
             .ins()
-            .icmp_imm_u(IntCC::UnsignedLessThan, rmag, 0x7f80_0000);
-        let ok = self.b.ins().band(floats, near);
-        let ok = self.b.ins().band(ok, normal);
-        let ok = self.b.ins().band(ok, finite);
-        (ok, r)
+            .icmp_imm_u(IntCC::UnsignedLessThan, from_lo, BEYOND - SMALLEST);
+        // the operands' bits beyond a float's, of those not known to be floats' values
+        let low = |l: &mut Self, v: Value| {
+            let bits = l.b.ins().bitcast(I64, mf(), v);
+            l.b.ins().band_imm_u(bits, LOW)
+        };
+        let low = match test {
+            (true, true) if !matches!(op, FpuOp::Sqrt) => {
+                let (xl, yl) = (low(self, x), low(self, y));
+                Some(self.b.ins().bor(xl, yl))
+            }
+            (true, _) => Some(low(self, x)),
+            (false, true) => Some(low(self, y)),
+            (false, false) => None,
+        };
+        if let Some(low) = low {
+            let floats = self.b.ins().icmp_imm_u(IntCC::Equal, low, 0);
+            ok = self.b.ins().band(ok, floats);
+        }
+        if let Some(near) = near {
+            ok = self.b.ins().band(ok, near);
+        }
+        // a zero that is the exact result (a renderer multiplies by zero all the time): a sum
+        // or a root of doubles is only zero exactly; a product or a quotient may have become
+        // zero below the doubles' range, unless an operand is zero
+        let zero = self.b.ins().icmp_imm_u(IntCC::Equal, mag, 0);
+        let fzero = self.b.ins().f64const(0.0);
+        let zero = match op {
+            FpuOp::Mul => {
+                let xz = self.b.ins().fcmp(FloatCC::Equal, x, fzero);
+                let yz = self.b.ins().fcmp(FloatCC::Equal, y, fzero);
+                let either = self.b.ins().bor(xz, yz);
+                self.b.ins().band(zero, either)
+            }
+            FpuOp::Div => {
+                let xz = self.b.ins().fcmp(FloatCC::Equal, x, fzero);
+                self.b.ins().band(zero, xz)
+            }
+            _ => zero,
+        };
+        (ok, r, r32, zero)
     }
 
     /// x op y under the control word 0xc7f, in a run's version where the SSE rounding
@@ -940,8 +1135,17 @@ impl Lifter<'_, '_> {
     }
 
     // ---- comparisons -----------------------------------------------------------------------
+    /// Two floats promoted are compared as the floats.
+    fn as_floats(&self, a: Value, b: Value) -> (Value, Value) {
+        match (self.promoted(a), self.promoted(b)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => (a, b),
+        }
+    }
+
     /// fcom and friends: C3 C2 C0 = 000 (a > b), 001 (a < b), 100 (equal), 111 (unordered).
     fn compare_fsw(&mut self, a: Value, b: Value) {
+        let (a, b) = self.as_floats(a, b);
         let bit = |l: &mut Self, cc: FloatCC, mask: i64| {
             let c = l.b.ins().fcmp(cc, a, b);
             let c = l.b.ins().uextend(I16, c);
@@ -963,6 +1167,7 @@ impl Lifter<'_, '_> {
 
     /// fcomi and friends set ZF, PF, CF like an unsigned integer compare (all three if unordered).
     fn compare_eflags(&mut self, a: Value, b: Value) {
+        let (a, b) = self.as_floats(a, b);
         let z = self.b.ins().fcmp(FloatCC::UnorderedOrEqual, a, b);
         let p = self.b.ins().fcmp(FloatCC::Unordered, a, b);
         let c = self.b.ins().fcmp(FloatCC::UnorderedOrLessThan, a, b);
@@ -1020,6 +1225,11 @@ impl Lifter<'_, '_> {
                         && let Some(f) = self.promoted(v)
                     {
                         f
+                    } else if i.memory_size() == MemorySize::Float32
+                        && (self.usual87 || self.near24)
+                    {
+                        // to nearest: the SSE's conversion
+                        self.b.ins().fdemote(F32, v)
                     } else if i.memory_size() == MemorySize::Float32 {
                         // rounded to a float as the control word says
                         let v = self.arith(FpuOp::Round, v, v);
@@ -1111,10 +1321,20 @@ impl Lifter<'_, '_> {
             }
             Fchs | Fabs | Fsqrt | Frndint => {
                 let v = self.st(0);
-                let r = match m {
-                    Fchs => self.b.ins().fneg(v),
-                    Fabs => self.b.ins().fabs(v),
-                    Fsqrt => self.arith(FpuOp::Sqrt, v, v),
+                // (of a float promoted: on the float, the float for `floats32`)
+                let f = self.promoted(v).filter(|_| self.near24);
+                let r = match (m, f) {
+                    (Fchs, Some(f)) => {
+                        let f = self.b.ins().fneg(f);
+                        self.b.ins().fpromote(F64, f)
+                    }
+                    (Fabs, Some(f)) => {
+                        let f = self.b.ins().fabs(f);
+                        self.b.ins().fpromote(F64, f)
+                    }
+                    (Fchs, None) => self.b.ins().fneg(v),
+                    (Fabs, None) => self.b.ins().fabs(v),
+                    (Fsqrt, _) => self.arith(FpuOp::Sqrt, v, v),
                     _ => self.round_rc(v),
                 };
                 self.set_st(0, r);
@@ -1130,7 +1350,13 @@ impl Lifter<'_, '_> {
                     Fldlg2 => LOG10_2,
                     _ => LN_2,
                 };
-                let v = self.b.ins().f64const(c);
+                let v = if matches!(m, Fld1 | Fldz) && self.near24 {
+                    // (a float promoted: the float for `floats32`)
+                    let f = self.b.ins().f32const(c as f32);
+                    self.b.ins().fpromote(F64, f)
+                } else {
+                    self.b.ins().f64const(c)
+                };
                 self.fpush(v);
             }
             Fcom | Fcomp | Fucom | Fucomp | Ficom | Ficomp | Fcompp | Fucompp | Ftst => {

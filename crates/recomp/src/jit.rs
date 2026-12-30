@@ -96,6 +96,20 @@ pub fn compile(prog: &Program, smc: &Smc, code: &mut Code, hooks: &[(u32, Hook)]
     compile_cached(prog, smc, code, hooks, None)
 }
 
+/// The cache's key for these hooks. A hooked function is two in the code (the lifted one and
+/// the call to the host), so the functions' numbers in the file are those of one set of hooks;
+/// a set that depends on a switch (a check that hooks one function more) read the other's file
+/// and stopped with "DuplicateDefinition".
+fn with_hooks(key: &[u8; 32], hooks: &[(u32, Hook)]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut at: Vec<u32> = hooks.iter().map(|h| h.0).collect();
+    at.sort_unstable();
+    let mut hash = Sha256::new();
+    hash.update(key);
+    at.iter().for_each(|a| hash.update(a.to_le_bytes()));
+    hash.finalize().into()
+}
+
 /// As `compile`, with the lifted functions' machine code kept in `cache` (a file, and the key
 /// it is valid for: what made it, our program and the game's EXE). A file with another key is
 /// replaced.
@@ -107,6 +121,7 @@ pub fn compile_cached(
     cache: Option<(&Path, [u8; 32])>,
 ) -> Compiled {
     let cache = cache.filter(|_| crate::config::env("DUMP").is_none());
+    let cache = cache.map(|(path, key)| (path, with_hooks(&key, hooks)));
     let mut flags = settings::builder();
     flags.set("opt_level", "speed").unwrap();
     flags.set("is_pic", "false").unwrap();
@@ -409,6 +424,7 @@ pub fn compile_cached(
     assert_eq!(hooks.len(), originals.len(), "a function hooked twice");
     let (dense, dense_base) = Dispatch::dense(&table);
     let far = table.partition_point(|e| ((e.0 - dense_base) as usize) < dense.len());
+    let far = rt::Far::new(&table[far..]);
     let _ = DISPATCH.set(Dispatch {
         table,
         dense,
@@ -701,4 +717,21 @@ fn dump(addr: u32, code: &[u8], locs: &[(u32, u32)]) {
         );
     }
     eprint!("{out}");
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    fn hook(_: &mut rt::Cpu) {}
+
+    #[test]
+    fn the_caches_key_is_one_set_of_hooks() {
+        let key = [7; 32];
+        let two = with_hooks(&key, &[(0x1000, hook), (0x2000, hook)]);
+        assert_eq!(two, with_hooks(&key, &[(0x2000, hook), (0x1000, hook)]));
+        assert_ne!(two, with_hooks(&key, &[(0x1000, hook)]));
+        assert_ne!(two, with_hooks(&key, &[(0x1000, hook), (0x2000, hook), (0x3000, hook)]));
+        assert_ne!(two, with_hooks(&[8; 32], &[(0x1000, hook), (0x2000, hook)]));
+    }
 }

@@ -146,7 +146,43 @@ fn store32(a: &mut CodeAssembler) -> Result<(), IcedError> {
     a.ret()
 }
 
-const SNIPPETS: [(&str, Snippet); 9] = [
+/// (p, cw): under cw, a chain on the floats a, b, c at p, each result stored as a double
+/// from p + 16 on: a*b, +c, /b, sqrt of its magnitude, the square of that negated, -1, +0,
+/// c / that, -a; the last one also as a float at p + 88.
+fn chain32(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.mov(eax, dword_ptr(esp + 4))?;
+    a.fnstcw(word_ptr(eax + 120))?;
+    a.fldcw(word_ptr(esp + 8))?;
+    a.fld(dword_ptr(eax))?;
+    a.fmul(dword_ptr(eax + 4))?;
+    a.fst(qword_ptr(eax + 16))?;
+    a.fadd(dword_ptr(eax + 8))?;
+    a.fst(qword_ptr(eax + 24))?;
+    a.fdiv(dword_ptr(eax + 4))?;
+    a.fst(qword_ptr(eax + 32))?;
+    a.fabs()?;
+    a.fsqrt()?;
+    a.fst(qword_ptr(eax + 40))?;
+    a.fchs()?;
+    a.fmul_2(st0, st0)?;
+    a.fst(qword_ptr(eax + 48))?;
+    a.fld1()?;
+    a.fsubp(st1, st0)?;
+    a.fst(qword_ptr(eax + 56))?;
+    a.fldz()?;
+    a.faddp(st1, st0)?;
+    a.fst(qword_ptr(eax + 64))?;
+    a.fld(dword_ptr(eax + 8))?;
+    a.fdivrp(st1, st0)?;
+    a.fst(qword_ptr(eax + 72))?;
+    a.fsub(dword_ptr(eax))?;
+    a.fst(qword_ptr(eax + 80))?;
+    a.fstp(dword_ptr(eax + 88))?;
+    a.fldcw(word_ptr(eax + 120))?;
+    a.ret()
+}
+
+const SNIPPETS: [(&str, Snippet); 10] = [
     ("arith", arith),
     ("copy64", copy64),
     ("round", round),
@@ -156,6 +192,7 @@ const SNIPPETS: [(&str, Snippet); 9] = [
     ("stack8", stack8),
     ("precision", precision),
     ("store32", store32),
+    ("chain32", chain32),
 ];
 
 fn same(x: f64, y: f64) -> bool {
@@ -543,5 +580,122 @@ fn x87_store_floats() {
             same(got as f64, want as f64),
             "fstp dword ({x:e}, {xb:#x}) cw {cw:#x}: {got:e} want {want:e}"
         );
+    }
+}
+
+/// A chain of operations on floats under 24 bits to nearest (0x07f, this game's renderer):
+/// each is the float operation on the floats of the one before (`floats32` in lift/x87.rs),
+/// against the FPU's rounding (`rt_fpu_round`) step by step. With floats of every size, at
+/// the ends of a float's range (a result beyond it, which the FPU's wider exponent keeps,
+/// and the next operation on it), zeros, infinite ones and NaN; and under other control
+/// words, where the chain goes the other ways.
+#[test]
+fn x87_float_chain() {
+    use recomp::rt::{FpuOp, rt_fpu_round};
+    let g = Guest::new(&SNIPPETS);
+    let mut rng = Rng(0x6a09_e667_f3bc_c908);
+    let m = &g.mem;
+    let tiny = f32::MIN_POSITIVE;
+    let special = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        3.0,
+        16777215.0,
+        tiny,
+        -tiny,
+        f32::from_bits(tiny.to_bits() + 1),
+        f32::from_bits(tiny.to_bits() - 1),
+        f32::from_bits(1),
+        f32::from_bits(0x3f7f_ffff),
+        f32::MAX,
+        -f32::MAX,
+        1e19,
+        1e-19,
+        1e30,
+        -1e-30,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    // the smallest normal float as a result rounded up from below (the FPU keeps the
+    // number below it), a product beyond a float's range and back, exact zeros
+    let first = [
+        (f32::from_bits(0x3f7f_ffff), tiny, 0.0),
+        (tiny, f32::from_bits(0x3f7f_ffff), tiny),
+        (1e30, 1e30, 1.0),
+        (1e-30, 1e-30, 1e-30),
+        (1e-30, 1e-30, 0.0),
+        (0.0, 5.0, 0.0),
+        (-0.0, 5.0, 0.0),
+        (2.0, 0.5, -1.0),
+        (f32::MAX, 2.0, f32::MAX),
+        (f32::MAX, 1.0, f32::MAX),
+    ];
+    const CWS: [u32; 6] = [0x07f, 0x07f, 0x07f, 0xc7f, 0x37f, 0x27f];
+    for i in 0..400000 {
+        let mut v = || {
+            let bits = rng.next() as u32;
+            match bits % 3 {
+                0 => f32::from_bits(rng.next() as u32),
+                1 => 1.0 + (bits >> 8) as f32 / 16777216.0,
+                _ => special[(bits >> 8) as usize % special.len()],
+            }
+        };
+        let (a, b, c) = (v(), v(), v());
+        let (a, b, c) = first.get(i / CWS.len()).copied().unwrap_or((a, b, c));
+        let cw = CWS[i % CWS.len()];
+        for (k, f) in [a, b, c].into_iter().enumerate() {
+            m.wr32(SCRATCH + 4 * k as u32, f.to_bits());
+        }
+        g.call(9, &[SCRATCH, cw]);
+        let op = |op: FpuOp, x: f64, y: f64| {
+            if (cw & 0xe00) == 0x200 {
+                match op {
+                    FpuOp::Add => x + y,
+                    FpuOp::Sub => x - y,
+                    FpuOp::Mul => x * y,
+                    FpuOp::Div => x / y,
+                    _ => x.sqrt(),
+                }
+            } else {
+                rt_fpu_round(op as u32, x, y, cw)
+            }
+        };
+        let (a, b, c) = (a as f64, b as f64, c as f64);
+        let mut want = [0.0; 9];
+        want[0] = op(FpuOp::Mul, a, b);
+        want[1] = op(FpuOp::Add, want[0], c);
+        want[2] = op(FpuOp::Div, want[1], b);
+        want[3] = op(FpuOp::Sqrt, want[2].abs(), 0.0);
+        want[4] = op(FpuOp::Mul, -want[3], -want[3]);
+        want[5] = op(FpuOp::Sub, want[4], 1.0);
+        want[6] = op(FpuOp::Add, want[5], 0.0);
+        want[7] = op(FpuOp::Div, c, want[6]);
+        want[8] = op(FpuOp::Sub, want[7], a);
+        for (k, &w) in want.iter().enumerate() {
+            let got = f64::from_bits(u64::from_le_bytes(
+                m.slice(SCRATCH + 16 + 8 * k as u32, 8).try_into().unwrap(),
+            ));
+            assert!(
+                same(got, w),
+                "step {k} of ({:#x}, {:#x}, {:#x}) cw {cw:#x}: {:#x} want {:#x}",
+                (a as f32).to_bits(),
+                (b as f32).to_bits(),
+                (c as f32).to_bits(),
+                got.to_bits(),
+                w.to_bits()
+            );
+        }
+        // the store, to nearest (the others' rounding of a store: `x87_store_floats`)
+        if (cw & 0xc00) == 0 {
+            let got = f32::from_bits(m.rd32(SCRATCH + 88));
+            let w = want[8] as f32;
+            assert!(
+                same(got as f64, w as f64),
+                "the store of ({a:e}, {b:e}, {c:e}) cw {cw:#x}: {got:e} want {w:e}"
+            );
+        }
     }
 }
