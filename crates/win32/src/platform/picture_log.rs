@@ -1,8 +1,9 @@
 //! `--picture-log=file` (a test switch): one line per picture shown, to find out why the frame
 //! rate drops now and then. A line (tab-separated, a header first): the time since the first
 //! picture, the picture's time (since the one before), waited for the pace, handed over, Glide's
-//! draws and vertices, then the game's kind of picture and its own counters. From
-//! motorhead_rust, where it showed that the drops follow the geometry the game draws.
+//! draws and vertices, then the game's kind of picture and its own counters, last the thousands
+//! of cycles the game's thread worked on it (Windows: not those it waited or another program had
+//! its core, so it compares on a machine that is not quiet). From motorhead_rust, where it showed that the drops follow the geometry the game draws.
 //!
 //! The game adds what only it knows: a letter for the kind of picture (`kind`: a logic frame, a
 //! picture between...) and counters (`columns` names them once, `count` adds to them for the
@@ -21,6 +22,8 @@ struct Log {
     start: Instant,
     last: Instant,
     lines: u64,
+    /// the thread's cycles at the last picture
+    cycles: u64,
     /// written out last (the process ends without dropping it)
     flushed: Instant,
 }
@@ -38,6 +41,7 @@ fn log() -> Option<&'static Mutex<Log>> {
             start: now,
             last: now,
             lines: 0,
+            cycles: 0,
             flushed: now,
         }))
     })
@@ -90,9 +94,10 @@ pub(super) fn picture(paced: Duration, handed: Duration) {
     if l.lines == 0 {
         let _ = writeln!(
             l.out,
-            "t_ms\tms\tpaced\thanded\tdraws\tvertices\tkind\t{}",
-            names.join("\t")
+            "t_ms\tms\tpaced\thanded\tdraws\tvertices\tkind\t{}kcycles",
+            names.iter().map(|n| format!("{n}\t")).collect::<String>()
         );
+        l.cycles = thread_cycles();
         // the first picture's time: from the start of the log
         l.start = now;
         l.last = now;
@@ -111,11 +116,27 @@ pub(super) fn picture(paced: Duration, handed: Duration) {
     for g in &GAME[..names.len()] {
         let _ = write!(l.out, "\t{}", g.swap(0, Relaxed));
     }
-    let _ = writeln!(l.out);
+    let cycles = thread_cycles();
+    let _ = writeln!(l.out, "\t{}", (cycles - l.cycles) / 1000);
+    l.cycles = cycles;
     l.last = now;
     l.lines += 1;
     if now - l.flushed >= Duration::from_secs(1) {
         let _ = l.out.flush();
         l.flushed = now;
     }
+}
+
+/// The cycles this thread has run so far (0 where the system does not say).
+fn thread_cycles() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::GetCurrentThread;
+        use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+        let mut n = 0;
+        unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut n) };
+        n
+    }
+    #[cfg(not(windows))]
+    0
 }

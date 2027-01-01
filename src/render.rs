@@ -47,9 +47,21 @@ fn set_f(a: u32, v: f32) {
     mem().wr32(a, v.to_bits());
 }
 
+/// `N` floats in guest memory, read as one.
+fn floats<const N: usize>(a: u32) -> [f32; N] {
+    let b = mem().slice(a, 4 * N);
+    std::array::from_fn(|k| f32::from_le_bytes([b[4 * k], b[4 * k + 1], b[4 * k + 2], b[4 * k + 3]]))
+}
+
+/// Four floats into guest memory, written as one.
+fn set_four(a: u32, v: [f32; 4]) {
+    let b: [[u8; 4]; 4] = v.map(f32::to_le_bytes);
+    mem().slice(a, 16).copy_from_slice(b.as_flattened());
+}
+
 /// Three floats in guest memory: a place or a normal.
 fn three(a: u32) -> [f32; 3] {
-    [f(a), f(a + 4), f(a + 8)]
+    floats(a)
 }
 
 /// `--check-hooks`: the game's own function runs after all, because the hook does not know
@@ -64,11 +76,17 @@ fn not_ours(what: &str, why: std::fmt::Arguments) {
 /// fistp to a dword under rounding to nearest, its low byte: beyond an int's range (and for
 /// a NaN) the FPU stores 0x80000000.
 fn fist_byte(v: f32) -> u8 {
-    let r = v.round_ties_even();
-    if (-2_147_483_648.0..2_147_483_648.0).contains(&r) {
-        r as i32 as u8
-    } else {
-        0
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_cvtss_si32, _mm_set_ss};
+        // SAFETY: SSE belongs to x86-64. It rounds to even as the FPU does (nobody changes
+        // that for our code), and what is no int becomes 0x80000000, whose low byte is 0
+        unsafe { _mm_cvtss_si32(_mm_set_ss(v)) as u8 }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let r = v.round_ties_even();
+        if (-2_147_483_648.0..2_147_483_648.0).contains(&r) { r as i32 as u8 } else { 0 }
     }
 }
 
@@ -184,13 +202,17 @@ fn transform(c: &Cpu) {
         let mut o = [0f32; 4];
         let mut w = m.rd32(vertex);
         for _ in 0..m.rd16(vertex + 4) {
-            let bone = bones.wrapping_add(m.rd32(w + 0x10).wrapping_mul(0x40));
-            let b = |k: u32| f(bone.wrapping_add(4 * k));
-            let (w0, w1, w2, w3) = (f(w), f(w + 4), f(w + 8), f(w + 0xc));
-            o[0] = (((w2 * b(2) + b(3) * w3) + b(1) * w1) + b(0) * w0) + o[0];
-            o[1] += ((b(6) * w2 + w0 * b(4)) + b(7) * w3) + w1 * b(5);
-            o[2] += ((b(11) * w3 + b(10) * w2) + w0 * b(8)) + w1 * b(9);
-            o[3] += ((b(14) * w2 + b(15) * w3) + w0 * b(12)) + w1 * b(13);
+            let b: [f32; 16] = floats(bones.wrapping_add(m.rd32(w + 0x10).wrapping_mul(0x40)));
+            let weight: [f32; 4] = floats(w);
+            // the matrix's columns, each times its part of the place
+            let [x, y, z, one]: [[f32; 4]; 4] = std::array::from_fn(|c| {
+                std::array::from_fn(|row| b[4 * row + c] * weight[c])
+            });
+            // added up row by row in the game's order, which is another one for each
+            let second = [one[0], x[1], one[2], one[3]];
+            let third = [y[0], one[1], x[2], x[3]];
+            let last = [x[0], y[1], y[2], y[3]];
+            o = std::array::from_fn(|k| o[k] + (((z[k] + second[k]) + third[k]) + last[k]));
             w += WEIGHT;
         }
         o
@@ -205,10 +227,7 @@ fn transform(c: &Cpu) {
             o = std::array::from_fn(|k| (there[k] - o[k]) * part + o[k]);
         }
         let r = 1.0 / o[3];
-        set_f(out, o[0] * r);
-        set_f(out + 4, o[1] * r);
-        set_f(out + 8, o[2] * r);
-        set_f(out + 0xc, r);
+        set_four(out, [o[0] * r, o[1] * r, o[2] * r, r]);
 
         // the colour: between shadow and light by the sun's direction, then the lights
         let (p, n) = (three(src + 8), three(src + 0x14));
@@ -599,7 +618,6 @@ fn triangles(c: &mut Cpu, behind: bool, corner: Corner) {
     let projected = |place: [f32; 3], cut: bool| {
         if behind { project_behind(&p, place, cut) } else { project(&p, place) }
     };
-    let put = |d: u32, v: [f32; 4]| (0..4).for_each(|k| set_f(d + 4 * k as u32, v[k]));
 
     let mut buffer = Buffer { at: m.rd32(state + BUFFER), next: 0, last: 0 };
     buffer.lock(c);
@@ -617,7 +635,7 @@ fn triangles(c: &mut Cpu, behind: bool, corner: Corner) {
                 if from_front(&places, mirrored) {
                     for k in 0..3 {
                         let d = buffer.next;
-                        put(d, projected(places[k], false));
+                        set_four(d, projected(places[k], false));
                         m.wr32(d + 0x10, m.rd32(v[k] + 0x10));
                         m.wr32(d + 0x14, fog);
                         corner.write(m, d, v[k], uv(k));
@@ -651,7 +669,7 @@ fn triangles(c: &mut Cpu, behind: bool, corner: Corner) {
                     let end = polygon.wrapping_add(size.wrapping_mul(n));
                     let mut d = polygon;
                     while d < end {
-                        put(d, projected(three(d), true));
+                        set_four(d, projected(three(d), true));
                         // the game's function leaves these three bytes of a new corner as
                         // they were in memory: the specular colour, of whatever was there
                         (0..3).for_each(|i| m.wr8(d + 0x14 + i, (fog >> (8 * i)) as u8));

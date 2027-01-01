@@ -149,7 +149,6 @@ pub fn compile_cached(
     jb.symbol("rt_yield", rt::rt_yield as *const u8);
     jb.symbol("rt_catch", rt::rt_catch as *const u8);
     jb.symbol("rt_hook", rt::rt_hook as *const u8);
-    jb.symbol("rt_poll", &rt::POLL as *const _ as *const u8);
     let mut module = JITModule::new(jb);
     let tcfg = module.target_config();
     let ptr = tcfg.pointer_type();
@@ -183,9 +182,6 @@ pub fn compile_cached(
     let h_mxcsr_set = decl("rt_mxcsr_set", &sig(host_cc, &[I32], None));
     let h_hook = decl("rt_hook", &sig(host_cc, &[ptr, I32], None));
     let h_catch = decl("rt_catch", &sig(host_cc, &[ptr, I32], Some(ptr)));
-    let d_poll = module
-        .declare_data("rt_poll", Linkage::Import, true, false)
-        .unwrap();
 
     let ids: BTreeMap<u32, FuncId> = prog
         .fns
@@ -269,7 +265,6 @@ pub fn compile_cached(
                         mxcsr_set: module.declare_func_in_func(h_mxcsr_set, b.func),
                         yield_: module.declare_func_in_func(h_yield, b.func),
                         catch: module.declare_func_in_func(h_catch, b.func),
-                        poll: module.declare_data_in_func(d_poll, b.func),
                         guest_sig: b.import_signature(guest_sig.clone()),
                     };
                     let mut get_fn =
@@ -685,14 +680,17 @@ fn load(path: &Path, key: &[u8; 32]) -> Option<Vec<Blob>> {
     (r.at == data.len()).then_some(blobs)
 }
 
-/// `--dump=<hex address>`: the machine code compiled for that function, disassembled to
-/// stderr (with the cache file not read).
+/// `--dump=<hex address>[,<hex address>...]`: the machine code compiled for those functions,
+/// disassembled to stderr (with the cache file not read).
 pub fn dump_of(addr: u32) -> bool {
-    static A: OnceLock<Option<u32>> = OnceLock::new();
-    *A.get_or_init(|| {
-        crate::config::env("DUMP")
-            .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-    }) == Some(addr)
+    static A: OnceLock<Vec<u32>> = OnceLock::new();
+    A.get_or_init(|| {
+        let list = crate::config::env("DUMP").unwrap_or_default();
+        list.split(',')
+            .filter_map(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .collect()
+    })
+    .contains(&addr)
 }
 
 fn dump(addr: u32, code: &[u8], locs: &[(u32, u32)]) {

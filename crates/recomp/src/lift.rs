@@ -7,10 +7,10 @@
 //! functions do not grow the host stack. Flags nobody reads are removed by Cranelift.
 
 use crate::discover::{Func, Program, direct_target};
-use crate::rt::Cpu;
+use crate::rt::{CALLED, Called, Cpu};
 use crate::smc::{Field, Smc};
 use cranelift_codegen::ir::{
-    self, Block, FuncRef, GlobalValue, InstBuilder, MemFlagsData, SigRef, Type, Value,
+    self, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Type, Value,
     condcodes::IntCC, types::*,
 };
 use cranelift_codegen::isa::TargetFrontendConfig;
@@ -52,9 +52,6 @@ pub struct Refs {
     pub mxcsr_set: FuncRef,
     pub yield_: FuncRef,
     pub catch: FuncRef,
-    /// the address of `rt::POLL`, a symbol (not a constant: the code is cached, and the
-    /// program's statics move from run to run)
-    pub poll: GlobalValue,
     pub guest_sig: SigRef,
 }
 
@@ -284,6 +281,7 @@ pub struct Lifter<'a, 'f> {
     fns: HashMap<u32, FuncRef>,
     cpu: Value,
     mem: Value,
+    /// eax..edi as I64, the upper half 0: an address is the register as it is
     r: [Variable; 8],
     cf: Variable,
     pf: Variable,
@@ -296,10 +294,6 @@ pub struct Lifter<'a, 'f> {
     /// a compare's condition codes read by fnstsw and a test stay in registers, and what
     /// nobody reads is not made
     fsw: Variable,
-    /// x87 control word (I16, in memory too) and its tests for the arithmetic (`x87::Mode`:
-    /// usual, near_or_trunc, add), see `set_fcw`
-    fcw: Variable,
-    mode_vars: [Variable; 7],
     cfg: TargetFrontendConfig,
     blocks: HashMap<u32, Block>,
     /// blocks that leave the function towards an address
@@ -334,6 +328,15 @@ pub struct Lifter<'a, 'f> {
     /// (none after a place reached from elsewhere)
     compared: Option<(Value, Value)>,
     in_ah: Option<(Value, Value)>,
+    /// along the straight way to here (`straight`; none after a place reached from elsewhere,
+    /// `forget`): each register as an earlier value (I64) and what was added to it, so that
+    /// `push`, `add esp` and `[esi+8]` are displacements of one register
+    known: [Option<(Value, i64)>; 8],
+    /// the flags' values there, and what the last instruction that set them made them from
+    known_flags: [Option<Value>; 5],
+    flags_of: Option<FlagsOf>,
+    /// I32 values that are the lower half of an I64 with nothing above it
+    wide: HashMap<Value, Value>,
     /// the instruction being lifted
     at: u32,
     /// the flags live at each instruction (`flow`; `ALL` where unknown)
@@ -353,11 +356,38 @@ pub struct Lifter<'a, 'f> {
     hooked: Option<&'a std::collections::HashSet<u32>>,
     /// small functions this one calls directly, lifted into it at each call (`inlinable`)
     inlines: HashMap<u32, Inline<'a>>,
+    /// the C library's `_ftol` (`FTOL`): a call to it is a conversion (`ftol`)
+    ftol: std::collections::HashSet<u32>,
     /// while lifting an inlined function: where its `ret` continues (the call's next)
     inline_ret: Option<Block>,
     /// instructions inlined into this function so far (`INLINE_BUDGET`)
     inlined: usize,
 }
+
+/// What the flags are of: a condition is one comparison of that, not put together from flags
+/// (`jl` after `cmp` was eight instructions).
+#[derive(Clone, Copy)]
+enum FlagsOf {
+    /// a subtraction or comparison x - y = r
+    Difference { x: Value, y: Value, r: Value },
+    /// and, or, xor, test: CF and OF are 0
+    Logic(Value),
+    /// ZF and SF are this result's, CF and OF something else
+    Result(Value),
+}
+
+/// A place in guest memory: an address (I64, the upper half 0) and a displacement the host's
+/// instruction adds. The guest adds in 32 bits; with a displacement below `NEAR` the sum is the
+/// same for every address a program can use (above the first 64 KB and below the last).
+#[derive(Clone, Copy)]
+struct Place {
+    at: Value,
+    off: i64,
+}
+
+/// The displacements (either sign) left to the host's instruction. With `rt::FIXED_BASE` they
+/// still fit its 32 bits.
+const NEAR: i64 = 0x1_0000;
 
 /// A function that rounds (x87 arithmetic) is lifted three times. Nearly all of a renderer's
 /// code runs under one control word, and a test of it at each operation, with the ways of all
@@ -397,6 +427,17 @@ struct Inline<'a> {
 const INLINE_MAX: usize = 24;
 const INLINE_BUDGET: usize = 600;
 
+/// Microsoft's `_ftol`: ST(0) popped as a 64-bit integer in edx:eax, truncated, with the
+/// control word changed for that and put back (two `fldcw`: the callers' fast bodies were left
+/// and entered again at each).
+const FTOL: &[u8] = &[
+    0x55, 0x8b, 0xec, 0x83, 0xc4, 0xf4, 0x9b, 0xd9, 0x7d, 0xfe, 0x9b, 0x66, 0x8b, 0x45, 0xfe, 0x80,
+    0xcc, 0x0c, 0x66, 0x89, 0x45, 0xfc, 0xd9, 0x6d, 0xfc, 0xdf, 0x7d, 0xf4, 0xd9, 0x6d, 0xfe, 0x8b,
+    0x45, 0xf4, 0x8b, 0x55, 0xf8, 0xc9, 0xc3,
+];
+/// The registers it writes (eax, edx, TOP).
+const FTOL_WRITES: u16 = 1 | 1 << 2 | D_TOP;
+
 fn mf() -> MemFlagsData {
     MemFlagsData::new()
 }
@@ -420,7 +461,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
             0 => b.ins().load(I64, mf(), cpu, offset_of!(Cpu, mem) as i32),
             base => b.ins().iconst(I64, base as i64),
         };
-        let r = std::array::from_fn(|_| b.declare_var(I32));
+        let r = std::array::from_fn(|_| b.declare_var(I64));
         let (cf, pf, zf, sf, of) = (
             b.declare_var(I8),
             b.declare_var(I8),
@@ -430,16 +471,6 @@ impl<'a, 'f> Lifter<'a, 'f> {
         );
         let top = b.declare_var(I32);
         let fsw = b.declare_var(I16);
-        let fcw = b.declare_var(I16);
-        let mode_vars = [
-            b.declare_var(I8),
-            b.declare_var(I8),
-            b.declare_var(I64),
-            b.declare_var(I8),
-            b.declare_var(I8),
-            b.declare_var(I8),
-            b.declare_var(I64),
-        ];
         let mut l = Lifter {
             b,
             f,
@@ -458,8 +489,6 @@ impl<'a, 'f> Lifter<'a, 'f> {
             of,
             top,
             fsw,
-            fcw,
-            mode_vars,
             cfg,
             blocks: HashMap::new(),
             exits: HashMap::new(),
@@ -478,6 +507,10 @@ impl<'a, 'f> Lifter<'a, 'f> {
             cw_changed: false,
             compared: None,
             in_ah: None,
+            known: [None; 8],
+            known_flags: [None; 5],
+            flags_of: None,
+            wide: HashMap::new(),
             at: 0,
             live: Live::default(),
             out: ALL,
@@ -488,6 +521,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
             exits_dirty: HashMap::new(),
             hooked: None,
             inlines: HashMap::new(),
+            ftol: std::collections::HashSet::new(),
             inline_ret: None,
             inlined: 0,
         };
@@ -515,7 +549,9 @@ impl<'a, 'f> Lifter<'a, 'f> {
     /// The state into its variables. (`state`: what nobody reads is left out.)
     fn load_state(&mut self) {
         for k in 0..8 {
-            let v = self.state(I32, offset_of!(Cpu, r) + 4 * k);
+            let flags = mf().with_notrap();
+            let off = (offset_of!(Cpu, r) + 4 * k) as i32;
+            let v = self.b.ins().uload32(flags, self.cpu, off);
             self.b.def_var(self.r[k], v);
         }
         for (var, off) in self.flag_vars() {
@@ -528,9 +564,21 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.xc.base = None;
         let sw = self.state(I16, offset_of!(Cpu, fsw));
         self.b.def_var(self.fsw, sw);
+        self.forget();
+    }
+
+    /// Whether what was known after the instruction before holds: not where every instruction
+    /// may be reached from elsewhere.
+    fn straight(&self) -> bool {
+        self.xc.enabled
+    }
+
+    /// A place reached from elsewhere too: only the variables hold.
+    fn forget(&mut self) {
         (self.compared, self.in_ah) = (None, None);
-        let cw = self.state(I16, offset_of!(Cpu, fcw));
-        self.set_fcw(cw);
+        self.known = [None; 8];
+        self.known_flags = [None; 5];
+        self.flags_of = None;
     }
 
     /// A field of `Cpu`. It cannot fault: Cranelift leaves out a load nobody uses.
@@ -553,7 +601,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
             l.b.ins().store(mf().with_notrap(), v, l.cpu, off as i32);
         };
         for k in (0..8).filter(|k| dirty & 1 << k != 0) {
-            put(self, self.r[k], offset_of!(Cpu, r) + 4 * k);
+            self.put_reg(k);
         }
         for (k, (var, off)) in self.flag_vars().into_iter().enumerate() {
             if live & 1 << k != 0 {
@@ -568,29 +616,83 @@ impl<'a, 'f> Lifter<'a, 'f> {
         }
     }
 
+    /// A register's value to `Cpu`.
+    fn put_reg(&mut self, k: usize) {
+        let v = self.reg(k);
+        let off = (offset_of!(Cpu, r) + 4 * k) as i32;
+        self.b.ins().store(mf().with_notrap(), v, self.cpu, off);
+    }
+
+    /// A register as an earlier value (I64) and what was added to it.
+    fn reg_parts(&mut self, k: usize) -> (Value, i64) {
+        match self.known[k] {
+            Some(p) => p,
+            None => (self.b.use_var(self.r[k]), 0),
+        }
+    }
     fn reg(&mut self, k: usize) -> Value {
-        self.b.use_var(self.r[k])
+        let (v, off) = self.reg_parts(k);
+        self.narrow(v, off)
+    }
+    /// The lower half of `v`, plus `off`.
+    fn narrow(&mut self, v: Value, off: i64) -> Value {
+        let n = self.b.ins().ireduce(I32, v);
+        if off == 0 {
+            self.wide.insert(n, v);
+            return n;
+        }
+        self.b.ins().iadd_imm_s(n, off as i32 as i64)
+    }
+    /// An I32 value with the upper half 0.
+    fn widen(&mut self, v: Value) -> Value {
+        match self.wide.get(&v) {
+            Some(&w) => w,
+            None => self.b.ins().uextend(I64, v),
+        }
     }
     fn set_reg(&mut self, k: usize, v: Value) {
+        let v = self.widen(v);
+        self.set_reg_parts(k, v, 0);
+    }
+    /// The register becomes `v` (I64, the upper half 0) + `off`, in 32 bits.
+    fn set_reg_parts(&mut self, k: usize, v: Value, off: i64) {
         assert!(
             self.writes & 1 << k != 0,
             "{:#x} writes register {k}",
             self.at
         );
-        self.b.def_var(self.r[k], v);
+        let off = off as i32 as i64;
+        let now = if off == 0 {
+            v
+        } else {
+            let n = self.narrow(v, off);
+            self.b.ins().uextend(I64, n)
+        };
+        self.b.def_var(self.r[k], now);
+        self.known[k] = self.straight().then_some((v, off));
+    }
+    /// Add a constant to a register.
+    fn bump(&mut self, k: usize, by: i64) {
+        let (v, off) = self.reg_parts(k);
+        self.set_reg_parts(k, v, off + by);
     }
     fn iconst(&mut self, t: Type, v: i64) -> Value {
         self.b.ins().iconst(t, v)
     }
     fn flag(&mut self, v: Variable) -> Value {
-        self.b.use_var(v)
+        match self.flag_index(v).and_then(|k| self.known_flags[k]) {
+            Some(known) => known,
+            None => self.b.use_var(v),
+        }
     }
-    /// The bit of a flag variable in a flag set (`flow`).
-    fn flag_bit(&self, var: Variable) -> u8 {
+    fn flag_index(&self, var: Variable) -> Option<usize> {
         [self.cf, self.pf, self.zf, self.sf, self.of]
             .iter()
             .position(|&v| v == var)
-            .map_or(ALL_FLAGS, |k| 1 << k)
+    }
+    /// The bit of a flag variable in a flag set (`flow`).
+    fn flag_bit(&self, var: Variable) -> u8 {
+        self.flag_index(var).map_or(ALL_FLAGS, |k| 1 << k)
     }
     /// A flag no later instruction reads becomes 0 (left as it was, the old value stayed
     /// alive across the function and the code was slower).
@@ -600,6 +702,9 @@ impl<'a, 'f> Lifter<'a, 'f> {
             _ => v,
         };
         self.b.def_var(var, v);
+        if let Some(k) = self.flag_index(var) {
+            self.known_flags[k] = self.straight().then_some(v);
+        }
     }
     fn zero_flags(&mut self, vars: &[Variable]) {
         let z = self.iconst(I8, 0);
@@ -609,45 +714,136 @@ impl<'a, 'f> Lifter<'a, 'f> {
     }
 
     // ---- memory ----------------------------------------------------------------------------
-    fn host(&mut self, a: Value) -> Value {
-        let a = self.b.ins().uextend(I64, a);
-        self.b.ins().iadd(self.mem, a)
+    /// The host's address of a place: a value and a displacement.
+    fn host(&mut self, p: Place) -> (Value, i32) {
+        match FIXED_BASE.load(std::sync::atomic::Ordering::Relaxed) as i64 {
+            0 => (self.b.ins().iadd(self.mem, p.at), p.off as i32),
+            base => match self.constant(p.at) {
+                // (the whole address: Cranelift kept the sums it made itself in registers)
+                Some(a) => (self.iconst(I64, base + (a + p.off)), 0),
+                None => (p.at, (base + p.off) as i32),
+            },
+        }
+    }
+    fn constant(&self, v: Value) -> Option<i64> {
+        let dfg = &self.b.func.dfg;
+        match dfg.insts[dfg.value_def(v).inst()?] {
+            ir::InstructionData::UnaryImm {
+                opcode: ir::Opcode::Iconst,
+                imm,
+            } => Some(imm.bits()),
+            _ => None,
+        }
+    }
+    /// The place at a guest address (I32).
+    fn place_at(&mut self, a: Value) -> Place {
+        let at = self.widen(a);
+        Place { at, off: 0 }
+    }
+    /// The place at an earlier value and what was added to it (`reg_parts`).
+    fn place_of(&mut self, (at, off): (Value, i64)) -> Place {
+        if off.abs() < NEAR {
+            return Place { at, off };
+        }
+        let a = self.narrow(at, off);
+        self.place_at(a)
+    }
+    fn load_from(&mut self, p: Place, t: Type) -> Value {
+        let (at, off) = self.host(p);
+        self.b.ins().load(t, mf(), at, off)
+    }
+    fn store_to(&mut self, p: Place, v: Value) {
+        let (at, off) = self.host(p);
+        self.b.ins().store(mf(), v, at, off);
+    }
+    /// A dword on its way to a register: I32 and its I64 (`wide`).
+    fn load_wide(&mut self, p: Place) -> Value {
+        let (at, off) = self.host(p);
+        let w = self.b.ins().uload32(mf(), at, off);
+        self.narrow(w, 0)
     }
     fn load(&mut self, a: Value, size: u32) -> Value {
-        let p = self.host(a);
-        self.b.ins().load(ty(size), mf(), p, 0)
+        let p = self.place_at(a);
+        self.load_from(p, ty(size))
     }
     fn store(&mut self, a: Value, v: Value) {
-        let p = self.host(a);
-        self.b.ins().store(mf(), v, p, 0);
+        let p = self.place_at(a);
+        self.store_to(p, v);
     }
 
     /// The effective address of the instruction's memory operand (guest address, i32).
     fn addr(&mut self, i: &Instruction) -> Value {
-        let mut a = match self.smc.disp.get(&i.ip32()) {
-            Some(&f) => self.field(f, 4),
-            None => self.iconst(I32, i.memory_displacement32() as i64),
+        let (at, off) = self.addr_parts(i);
+        self.narrow(at, off)
+    }
+
+    /// The instruction's memory operand.
+    fn place(&mut self, i: &Instruction) -> Place {
+        let p = self.addr_parts(i);
+        self.place_of(p)
+    }
+
+    /// The effective address as a value (I64, the upper half 0) and a constant to add to it in
+    /// 32 bits.
+    fn addr_parts(&mut self, i: &Instruction) -> (Value, i64) {
+        // what is added up in 32 bits, if it is more than one register
+        let mut sum: Option<Value> = None;
+        let mut one: Option<Value> = None;
+        let mut off = 0;
+        let add = |l: &mut Self, sum: &mut Option<Value>, v: Value| {
+            *sum = Some(match *sum {
+                Some(s) => l.b.ins().iadd(s, v),
+                None => v,
+            });
         };
+        match self.smc.disp.get(&i.ip32()) {
+            Some(&f) => {
+                let d = self.field(f, 4);
+                add(self, &mut sum, d);
+            }
+            None => off += i.memory_displacement32() as i32 as i64,
+        }
         if i.memory_base() != Register::None {
-            let b = self.reg(gpr(i.memory_base()));
-            a = self.b.ins().iadd(a, b);
+            let (v, o) = self.reg_parts(gpr(i.memory_base()));
+            off += o;
+            one = Some(v);
         }
         if i.memory_index() != Register::None {
-            let mut x = self.reg(gpr(i.memory_index()));
-            let s = i.memory_index_scale();
-            if s != 1 {
-                x = self.b.ins().imul_imm_u(x, s as i64);
+            let (v, o) = self.reg_parts(gpr(i.memory_index()));
+            let s = i.memory_index_scale() as i64;
+            off += o * s;
+            if s == 1 && one.is_none() {
+                one = Some(v);
+            } else {
+                let mut x = self.narrow(v, 0);
+                if s != 1 {
+                    x = self.b.ins().imul_imm_u(x, s);
+                }
+                add(self, &mut sum, x);
             }
-            a = self.b.ins().iadd(a, x);
         }
         if i.memory_segment() == Register::FS {
             let fs = self
                 .b
                 .ins()
                 .load(I32, mf(), self.cpu, offset_of!(Cpu, fs_base) as i32);
-            a = self.b.ins().iadd(a, fs);
+            add(self, &mut sum, fs);
         }
-        a
+        let off = off as i32 as i64;
+        match (one, sum) {
+            (Some(v), None) => (v, off),
+            (None, None) => (self.iconst(I64, off as u32 as i64), 0),
+            (one, Some(sum)) => {
+                let sum = match one {
+                    Some(v) => {
+                        let v = self.narrow(v, 0);
+                        self.b.ins().iadd(v, sum)
+                    }
+                    None => sum,
+                };
+                (self.widen(sum), off)
+            }
+        }
     }
 
     /// A code field the game rewrites, read from guest memory now; narrower fields are
@@ -717,8 +913,8 @@ impl<'a, 'f> Lifter<'a, 'f> {
         match i.op_kind(k) {
             OpKind::Register => self.read_reg(i.op_register(k)),
             OpKind::Memory => {
-                let a = self.addr(i);
-                self.load(a, size)
+                let p = self.place(i);
+                self.load_from(p, ty(size))
             }
             _ => {
                 if let Some(v) = self.dyn_imm(i, size) {
@@ -739,23 +935,23 @@ impl<'a, 'f> Lifter<'a, 'f> {
         match i.op_kind(k) {
             OpKind::Register => self.write_reg(i.op_register(k), v),
             _ => {
-                let a = self.addr(i);
-                self.store(a, v)
+                let p = self.place(i);
+                self.store_to(p, v)
             }
         }
     }
 
     fn push32(&mut self, v: Value) {
-        let sp = self.reg(4);
-        let sp = self.b.ins().iadd_imm_s(sp, -4);
-        self.set_reg(4, sp);
-        self.store(sp, v);
+        self.bump(4, -4);
+        let sp = self.reg_parts(4);
+        let p = self.place_of(sp);
+        self.store_to(p, v);
     }
     fn pop32(&mut self) -> Value {
-        let sp = self.reg(4);
-        let v = self.load(sp, 4);
-        let sp = self.b.ins().iadd_imm_s(sp, 4);
-        self.set_reg(4, sp);
+        let sp = self.reg_parts(4);
+        let p = self.place_of(sp);
+        let v = self.load_wide(p);
+        self.bump(4, 4);
         v
     }
 
@@ -780,8 +976,45 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.set_flag(self.pf, p);
     }
 
+    /// The condition as one comparison of what the flags are of.
+    fn compare(&mut self, cc: ConditionCode) -> Option<Value> {
+        use ConditionCode as C;
+        use IntCC::*;
+        let (x, y, r) = match self.flags_of? {
+            FlagsOf::Difference { x, y, r } => (x, y, r),
+            FlagsOf::Logic(r) => {
+                let t = self.b.func.dfg.value_type(r);
+                (r, self.iconst(t, 0), r)
+            }
+            FlagsOf::Result(r) if matches!(cc, C::e | C::ne | C::s | C::ns) => {
+                let t = self.b.func.dfg.value_type(r);
+                (r, self.iconst(t, 0), r)
+            }
+            FlagsOf::Result(_) => return None,
+        };
+        let icc = match cc {
+            C::b => UnsignedLessThan,
+            C::ae => UnsignedGreaterThanOrEqual,
+            C::be => UnsignedLessThanOrEqual,
+            C::a => UnsignedGreaterThan,
+            C::e => Equal,
+            C::ne => NotEqual,
+            C::l => SignedLessThan,
+            C::ge => SignedGreaterThanOrEqual,
+            C::le => SignedLessThanOrEqual,
+            C::g => SignedGreaterThan,
+            C::s => return Some(self.msb(r)),
+            C::ns => return Some(self.b.ins().icmp_imm_u(SignedGreaterThanOrEqual, r, 0)),
+            C::o | C::no | C::p | C::np | C::None => return None,
+        };
+        Some(self.b.ins().icmp(icc, x, y))
+    }
+
     fn cond(&mut self, cc: ConditionCode) -> Value {
         use ConditionCode as C;
+        if let Some(v) = self.compare(cc) {
+            return v;
+        }
         let (cf, pf, zf, sf, of) = (self.cf, self.pf, self.zf, self.sf, self.of);
         let (v, negate) = match cc {
             C::o | C::no => (self.flag(of), cc == C::no),
@@ -834,12 +1067,36 @@ impl<'a, 'f> Lifter<'a, 'f> {
             let f = self.guest_fn(t);
             self.b.ins().return_call(f, &[self.cpu]);
         } else {
-            let call = self.b.ins().call(self.refs.lookup, &[self.cpu, tgt]);
-            let fp = self.b.inst_results(call)[0];
+            let fp = self.look_up(tgt);
             self.b
                 .ins()
                 .return_call_indirect(self.refs.guest_sig, fp, &[self.cpu]);
         }
+    }
+
+    /// The function at an address known only at run time: from `Cpu::called`, or `rt_lookup`.
+    fn look_up(&mut self, tgt: Value) -> Value {
+        let k = self.b.ins().ushr_imm_u(tgt, 4);
+        let k = self.b.ins().band_imm_u(k, CALLED as i64 - 1);
+        let k = self.b.ins().uextend(I64, k);
+        let at = self.b.ins().imul_imm_u(k, size_of::<Called>() as i64);
+        let called = self.state(I64, offset_of!(Cpu, called));
+        let at = self.b.ins().iadd(called, at);
+        let flags = mf().with_notrap();
+        let addr = offset_of!(Called, addr) as i32;
+        let addr = self.b.ins().load(I32, flags, at, addr);
+        let f = self.b.ins().load(I64, flags, at, offset_of!(Called, f) as i32);
+        let same = self.b.ins().icmp(IntCC::Equal, addr, tgt);
+        let (ask, go) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(ask);
+        self.b.append_block_param(go, I64);
+        self.b.ins().brif(same, go, &[f.into()], ask, &[]);
+        self.b.switch_to_block(ask);
+        let call = self.b.ins().call(self.refs.lookup, &[self.cpu, tgt]);
+        let f = self.b.inst_results(call)[0];
+        self.b.ins().jump(go, &[f.into()]);
+        self.b.switch_to_block(go);
+        self.b.block_params(go)[0]
     }
 
     /// The block that continues at `tgt`: the instruction's own block inside the function,
@@ -1047,7 +1304,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.joins = joins;
         self.dirty = dirty;
         // the call's next instruction is reached from the inlined `ret`s (the cache is empty)
-        (self.compared, self.in_ah) = (None, None);
+        self.forget();
         self.b
             .set_srcloc(cranelift_codegen::ir::SourceLoc::new(i.ip32()));
         self.inlines.insert(t, inl);
@@ -1060,7 +1317,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
             let blk = self.blocks[&i.ip32()];
             self.b.switch_to_block(blk);
             if before != Some(i.ip32()) || self.joins.contains(&i.ip32()) {
-                (self.compared, self.in_ah) = (None, None);
+                self.forget();
             }
             before = Some(i.next_ip32());
             if inl.heads.contains(&i.ip32()) {
@@ -1111,8 +1368,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
             let f = self.guest_fn(t);
             self.b.ins().call(f, &[self.cpu]);
         } else {
-            let call = self.b.ins().call(self.refs.lookup, &[self.cpu, tgt]);
-            let fp = self.b.inst_results(call)[0];
+            let fp = self.look_up(tgt);
             self.b
                 .ins()
                 .call_indirect(self.refs.guest_sig, fp, &[self.cpu]);
@@ -1212,6 +1468,8 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.helper(self.refs.string, Some(op));
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(head);
+        // (reached again from the loop's end)
+        self.forget();
         let n = self.reg(1);
         self.b.ins().brif(n, body, &[], done, &[]);
         self.b.switch_to_block(body);
@@ -1237,6 +1495,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.set_reg(1, n);
         self.b.ins().jump(head, &[]);
         self.b.switch_to_block(done);
+        self.forget();
     }
 
     /// Run a host helper on the synced state.
@@ -1271,9 +1530,16 @@ impl<'a, 'f> Lifter<'a, 'f> {
         }
         // the x87 cache lives along straight runs of instructions: not in functions with a
         // jump through a table (every instruction may be reached from it)
-        let indirect = addrs
-            .iter()
-            .any(|&a| code.at(a).unwrap().flow_control() == FlowControl::IndirectBranch);
+        // (nor with a jump whose offset the game rewrites: `jump_dyn` too)
+        let indirect = addrs.iter().any(|&a| {
+            let i = code.at(a).unwrap();
+            i.flow_control() == FlowControl::IndirectBranch
+                || self.smc.imm.contains_key(&a)
+                    && matches!(
+                        i.flow_control(),
+                        FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+                    )
+        });
         // nor with rewritten instructions (each version is lifted in its own branch)
         let variants = addrs.iter().any(|a| self.smc.variants.contains_key(a));
         if !variants {
@@ -1316,6 +1582,13 @@ impl<'a, 'f> Lifter<'a, 'f> {
                 if i.flow_control() != FlowControl::Call || self.smc.imm.contains_key(&a) {
                     continue;
                 }
+                if let Some(t) = direct_target(&i)
+                    && !self.hooked.is_some_and(|h| h.contains(&t))
+                    && code.img.read(t, FTOL.len()).is_some_and(|b| b == FTOL)
+                {
+                    self.ftol.insert(t);
+                    continue;
+                }
                 if let Some(t) = direct_target(&i).filter(|t| !self.inlines.contains_key(t))
                     && let Some(inl) = self.inlinable(code, t)
                 {
@@ -1331,8 +1604,11 @@ impl<'a, 'f> Lifter<'a, 'f> {
             })
             .collect();
         if !variants {
-            let inlines = &self.inlines;
-            let inlined = |t: u32| inlines.get(&t).map(|inl| inl.writes);
+            let (inlines, ftol) = (&self.inlines, &self.ftol);
+            let inlined = |t: u32| match ftol.contains(&t) {
+                true => Some(FTOL_WRITES),
+                false => inlines.get(&t).map(|inl| inl.writes),
+            };
             self.dirty = Some(flow::dirty(self.f, code, &inlined));
         }
         let rounds = addrs.iter().any(|&a| x87::rounds(&code.at(a).unwrap()))
@@ -1382,6 +1658,8 @@ impl<'a, 'f> Lifter<'a, 'f> {
         exits.sort_unstable();
         for (tgt, blk) in exits {
             self.b.switch_to_block(blk);
+            // (reached from several places)
+            self.forget();
             let known = Some(tgt).filter(|t| self.prog.fns.contains_key(t));
             self.put_state(self.exits_dirty[&tgt], self.flow.left(self.f.entry, known));
             let t = self.iconst(I32, tgt as i64);
@@ -1389,6 +1667,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
         }
         if let Some(d) = self.dyn_block {
             self.b.switch_to_block(d);
+            self.forget();
             let t = self.b.block_params(d)[0];
             // whichever instruction this goes on at: what `dirty` says of it holds
             self.put_state(D_ALL, ALL);
@@ -1421,7 +1700,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
             let blk = self.blocks[&a];
             self.b.switch_to_block(blk);
             if before != Some(a) || self.joins.contains(&a) {
-                (self.compared, self.in_ah) = (None, None);
+                self.forget();
             }
             before = Some(i.next_ip32());
             if heads.contains(&a) {
@@ -1521,7 +1800,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
     /// after it: Cranelift would have shared it) and at the end of both.
     fn versions(&mut self, code: &mut crate::discover::Code, run: &[u32]) {
         self.x87_settle();
-        (self.compared, self.in_ah) = (None, None);
+        self.forget();
         let cw = self.fcw();
         let cw = self.b.ins().uextend(I32, cw);
         let pcrc = self.b.ins().band_imm_u(cw, 0xf00);
@@ -1549,7 +1828,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
         );
         self.blocks.extend(kept);
         self.b.switch_to_block(other);
-        (self.compared, self.in_ah) = (None, None);
+        self.forget();
         if crate::config::env("NO_USUAL87").is_none() {
             // the usual control words: a version of their own (the general one's branches
             // spread its code: Recoil's vertex loop of ~40 instructions became ~7700)
@@ -1577,7 +1856,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
             self.blocks.extend(kept);
             self.b.switch_to_block(general);
         }
-        (self.compared, self.in_ah) = (None, None);
+        self.forget();
         // the general version: the first instruction here, the others as the loop comes to
         // them
         self.emit(&code.at(run[0]).unwrap());
@@ -1585,9 +1864,10 @@ impl<'a, 'f> Lifter<'a, 'f> {
 
     /// At a loop head: let another guest thread run if one is waiting for its turn.
     fn poll(&mut self) {
-        let ptr = self.cfg.pointer_type();
-        let at = self.b.ins().symbol_value(ptr, self.refs.poll);
-        let v = self.b.ins().load(I32, mf(), at, 0);
+        // (its address is in `Cpu`: a constant of the code was made before the loop and kept on
+        // the stack, in every function with a loop)
+        let at = self.state(I64, offset_of!(Cpu, poll));
+        let v = self.b.ins().load(I32, mf().with_notrap(), at, 0);
         let (slow, on) = (self.b.create_block(), self.b.create_block());
         self.b.ins().brif(v, slow, &[], on, &[]);
         self.b.switch_to_block(slow);
@@ -1618,8 +1898,18 @@ impl<'a, 'f> Lifter<'a, 'f> {
                 self.b.ins().return_(&[]);
                 true
             }
-            None => self.insn(i),
+            None => {
+                if i.rflags_modified() != 0 && i.flow_control() == FlowControl::Next {
+                    self.flags_of = None;
+                }
+                self.insn(i)
+            }
         };
+        // after a call or fldcw the next instruction is reached from another body too, after a
+        // jump or return only from elsewhere
+        if self.cw_changed || (ends && i.flow_control() != FlowControl::ConditionalBranch) {
+            self.forget();
+        }
         if !ends {
             // a join, or the next function (an entry that runs on into it, test `x87_fall`)
             let next = i.next_ip32();
@@ -1668,6 +1958,11 @@ impl<'a, 'f> Lifter<'a, 'f> {
     fn insn(&mut self, i: &Instruction) -> bool {
         use Mnemonic::*;
         let m = i.mnemonic();
+        if m == Call && direct_target(i).is_some_and(|t| self.ftol.contains(&t)) {
+            self.writes |= FTOL_WRITES;
+            self.convert_ftol();
+            return false;
+        }
         // the x87 cache stays over plain integer instructions; anything that may branch, call
         // or reach a helper writes it back first, on the one path all later code follows
         if !plain(i) || i.flow_control() != FlowControl::Next {
@@ -1706,9 +2001,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
                 } else {
                     0
                 };
-                let sp = self.reg(4);
-                let sp = self.b.ins().iadd_imm_s(sp, 4 + n);
-                self.set_reg(4, sp);
+                self.bump(4, 4 + n);
                 // an inlined function's: on in its caller, the state in its variables
                 if let Some(cont) = self.inline_ret {
                     self.b.ins().jump(cont, &[]);
@@ -1760,6 +2053,20 @@ impl<'a, 'f> Lifter<'a, 'f> {
                 let v = self.iconst(ty(n), selector(i.op1_register()));
                 self.wr(i, 0, v);
             }
+            Mov if i.op0_kind() == OpKind::Register
+                && i.op0_register().is_gpr32()
+                && (i.op1_kind() == OpKind::Memory || i.op1_kind() == OpKind::Register) =>
+            {
+                let to = gpr(i.op0_register());
+                if i.op1_kind() == OpKind::Memory {
+                    let p = self.place(i);
+                    let v = self.load_wide(p);
+                    self.set_reg(to, v);
+                } else {
+                    let (v, off) = self.reg_parts(gpr(i.op1_register()));
+                    self.set_reg_parts(to, v, off);
+                }
+            }
             Mov => {
                 let v = self.rd(i, 1, op_size(i, 0));
                 self.wr(i, 0, v);
@@ -1773,6 +2080,10 @@ impl<'a, 'f> Lifter<'a, 'f> {
                     self.b.ins().sextend(t, v)
                 };
                 self.wr(i, 0, v);
+            }
+            Lea if op_size(i, 0) == 4 => {
+                let (v, off) = self.addr_parts(i);
+                self.set_reg_parts(gpr(i.op0_register()), v, off);
             }
             Lea => {
                 let a = self.addr(i);
@@ -1808,7 +2119,8 @@ impl<'a, 'f> Lifter<'a, 'f> {
                     .icmp_imm_u(IntCC::Equal, if m == Inc { r } else { x }, min);
                 self.set_flag(self.of, o);
                 self.set_zsp(r);
-                self.wr(i, 0, r);
+                self.flags_of = Some(FlagsOf::Result(r)).filter(|_| self.straight());
+                self.add_imm(i, r, if m == Inc { 1 } else { -1 });
             }
             Neg => {
                 let n = op_size(i, 0);
@@ -1822,6 +2134,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
                 self.set_flag(self.cf, c);
                 self.set_flag(self.of, o);
                 self.set_zsp(r);
+                self.flags_of = Some(FlagsOf::Result(r)).filter(|_| self.straight());
                 self.wr(i, 0, r);
             }
             Not => {
@@ -2111,18 +2424,17 @@ impl<'a, 'f> Lifter<'a, 'f> {
             }
             Div | Idiv => self.div(i, m == Idiv),
             Leave => {
-                let bp = self.reg(5);
-                self.set_reg(4, bp);
+                let (bp, off) = self.reg_parts(5);
+                self.set_reg_parts(4, bp, off);
                 let v = self.pop32();
                 self.set_reg(5, v);
             }
             Enter => {
                 let bp = self.reg(5);
                 self.push32(bp);
-                let sp = self.reg(4);
-                self.set_reg(5, sp);
-                let sp = self.b.ins().iadd_imm_s(sp, -(i.immediate16() as i64));
-                self.set_reg(4, sp);
+                let (sp, off) = self.reg_parts(4);
+                self.set_reg_parts(5, sp, off);
+                self.bump(4, -(i.immediate16() as i64));
             }
             Movd | Movq | Movntq => self.mmx_move(i),
             Emms => {} // MMX and x87 registers are kept apart
@@ -2333,6 +2645,12 @@ impl<'a, 'f> Lifter<'a, 'f> {
             return;
         }
         let (x, y) = (self.rd(i, 0, n), self.rd(i, 1, n));
+        // a constant added to a register
+        let imm = (n == 4
+            && matches!(m, Add | Sub)
+            && !self.smc.imm.contains_key(&i.ip32())
+            && !matches!(i.op1_kind(), OpKind::Register | OpKind::Memory))
+        .then(|| i.immediate(1) as i32 as i64);
         let r = match m {
             Add | Adc => {
                 let mut r = self.b.ins().iadd(x, y);
@@ -2393,7 +2711,24 @@ impl<'a, 'f> Lifter<'a, 'f> {
             }
         };
         self.set_zsp(r);
-        if !matches!(m, Cmp | Test) {
+        self.flags_of = match m {
+            _ if !self.straight() => None,
+            Sub | Cmp => Some(FlagsOf::Difference { x, y, r }),
+            And | Test | Or | Xor => Some(FlagsOf::Logic(r)),
+            _ => Some(FlagsOf::Result(r)),
+        };
+        match imm {
+            _ if matches!(m, Cmp | Test) => {}
+            Some(by) => self.add_imm(i, r, if m == Sub { -by } else { by }),
+            None => self.wr(i, 0, r),
+        }
+    }
+
+    /// `r`, operand 0 plus a constant, to operand 0.
+    fn add_imm(&mut self, i: &Instruction, r: Value, by: i64) {
+        if i.op0_kind() == OpKind::Register && i.op0_register().is_gpr32() {
+            self.bump(gpr(i.op0_register()), by);
+        } else {
             self.wr(i, 0, r);
         }
     }
@@ -2567,6 +2902,10 @@ impl<'a, 'f> Lifter<'a, 'f> {
             self.set_flag(self.sf, v);
             let v = pick(self, npf, op);
             self.set_flag(self.pf, v);
+            // (a constant count is not 0 here)
+            if self.straight() && i.op1_kind() != OpKind::Register && !self.smc.imm.contains_key(&i.ip32()) {
+                self.flags_of = Some(FlagsOf::Result(r));
+            }
         }
     }
 
@@ -2739,10 +3078,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.b.switch_to_block(bad);
         // the registers for the report only: flags, TOP and the x87 cache stay as they are
         for k in 0..8 {
-            let v = self.b.use_var(self.r[k]);
-            self.b
-                .ins()
-                .store(mf(), v, self.cpu, (offset_of!(Cpu, r) + 4 * k) as i32);
+            self.put_reg(k);
         }
         let (a, k) = (
             self.iconst(I32, i.ip32() as i64),

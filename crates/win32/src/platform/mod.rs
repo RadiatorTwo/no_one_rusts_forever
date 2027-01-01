@@ -519,7 +519,7 @@ struct Thunk {
     f: Option<ImpFn>,
     /// not implemented: returns 0, and its first call is logged
     stub: bool,
-    /// never waits (Glide's drawing and state): the caller keeps the turn (`on_event`)
+    /// never waits (Glide's and Direct3D's drawing and state): the caller keeps the turn (`on_event`)
     quick: bool,
 }
 
@@ -531,7 +531,11 @@ fn thunk_add(name: String, nargs: i32, f: Option<ImpFn>) -> u32 {
     let quick = name
         .strip_prefix("glide2x!")
         .or_else(|| name.strip_prefix("sgl!"))
-        .is_some_and(|n| !SLOW_GLIDE.contains(&n));
+        .is_some_and(|n| !SLOW_GLIDE.contains(&n))
+        || name
+            .strip_prefix("IDirect3DDevice7::")
+            .or_else(|| name.strip_prefix("IDirect3DDevice3::"))
+            .is_some_and(|n| QUICK_D3D.contains(&n));
     t.push(Thunk {
         name,
         nargs,
@@ -541,6 +545,22 @@ fn thunk_add(name: String, nargs: i32, f: Option<ImpFn>) -> u32 {
     });
     THUNK_LO + 4 * (t.len() as u32 - 1)
 }
+
+/// Direct3D's drawing and state, which never wait: a thousand of these calls a picture.
+const QUICK_D3D: &[&str] = &[
+    "SetTexture",
+    "SetRenderState",
+    "GetRenderState",
+    "SetTextureStageState",
+    "GetTextureStageState",
+    "SetTransform",
+    "DrawPrimitive",
+    "DrawIndexedPrimitive",
+    "DrawPrimitiveStrided",
+    "DrawIndexedPrimitiveStrided",
+    "DrawPrimitiveVB",
+    "DrawIndexedPrimitiveVB",
+];
 
 /// Glide (and SGL) functions that may wait (the swap's pace, the window) or make the window: the turn is
 /// given up during them.

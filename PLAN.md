@@ -279,25 +279,54 @@ lost; a new EXE compiles 15 to 30 s first, which a time limit must allow for.
     in the yard is right. Compiling everything (once per version, then from the cache) took
     21 to 25 s instead of 17.
   - Not checked: other missions than m01s03.
+- **Done (2027-01-01, the second round):** 381 -> 465 and 505 -> 530 pictures a second, two runs
+  each in turns, in the cutscene after loading (the camera's way is the same in every run),
+  on a machine that was not quiet. In cycles of the game's thread a picture: 8.28 -> 6.49
+  million (-22 %) and 5.91 -> 5.75 million (-3 %).
+  - The lifter knows registers along a straight run of instructions as an earlier value and a
+    displacement, and what the flags are of (`lift.rs`: `known`, `flags_of`; tests/straight.rs):
+    addresses go into the instruction, a comparison and its jump are two instructions. The
+    FPU's control word is asked where it is used, not after every call. Code 5 to 25 % smaller.
+  - A call through a pointer looks into `Cpu::called` first (1024 places), `_ftol` is known by
+    its bytes and lifted as a conversion (tests/calls.rs). With the line above: -3 and -6 % (two series; single runs differ by more).
+  - 860 DrawPrimitive calls a picture, nearly all with the state of the one before: they join
+    the waiting ones without looking at it (`d3d::Render::join`, `Told::version`,
+    `ddraw::last_stamp`; test `draws_join_while_nothing_changes`). Each copied the 2 KB of
+    state before. Direct3D's drawing and state calls keep the turn (`QUICK_D3D`), as Glide's;
+    LeaveCriticalSection wakes others only if one waits. The renderer's hooks read and write
+    four floats at once. With these: about -19 %.
+  - The test of each 24-bit result was 9 % of the game's thread and the way for a zero 5 %
+    more: sums and roots are only tested for infinite and NaN (a sum of floats below their
+    normal numbers is exact), a zero product by its operands' bits (`floats32`, `zero_bits`).
+  - `--check-hooks`: 460 000 calls, 0 different; pictures of the yard are right. `cargo test`
+    passes (`next_picture_at_a_refresh` is timing: it failed once beside other test runs,
+    never alone). Not checked: other missions than m01s03, Linux (only `recomp` was compiled
+    for it).
+- `--picture-log` has a column `kcycles`: thousands of cycles the game's thread worked on the
+  picture. It compares better than pictures a second on a machine that is not quiet. The
+  scripted walk does not compare: its keys go by the clock, so the player ends up elsewhere
+  depending on the time of loading (another view, 25 % more or less work).
 - **Measure under the EXE's real name** (`target/perf/old/`, `new/no_one_rusts_forever.exe`): the
   NVIDIA driver spent 2.8 % of the game thread's time under that name and 24 % under
   `body3.exe` (it seems to work on a thread of its own only for the name it knows). Names of
   our functions: only from a build with line tables (`--config
   'profile.release.debug="line-tables-only"' --target-dir target/prof`, then `lines.py`); without
   them a private function shows as the public one before it.
-- **Open**, by what they would bring:
-  1. The game's own code is 60 % of the game thread (d3d.ren 32 %, lithtech.exe 25 %), in
-     hundreds of functions: 0x489270 4.0 %, d3d.ren 0x1007cbd4 3.7 %, lithtech.exe 0x434360
-     3.6 %, d3d.ren 0x1007b480 3.6 %, 0x10003c40 and 0x1007a6b0 2.0 % each. Ways: float to
-     integer (`fistp`, `_ftol`) as the processor's own instruction, a call through a pointer
-     without `rt_lookup` (1.8 %), a larger limit for lifting small functions into their
-     callers, and hooks, each worth what its function takes.
-  2. The 29 ms left of the texture hitch (the other formats' pixels and mipmaps, the copy in
+- **Open**, by what they would bring (profile of 2027-01-01 after the second round):
+  1. A thread of its own for drawing: `d3d::draw` with the vertices 6 %, `flush_batch` 3.5 %,
+     the driver 8 %, `gl::stage` 1 to 7 % (it waits for a lock in the driver while the present
+     thread shows a picture). Up to about 20 %, the largest single step left. What reads the
+     picture back (Lock, Blt) has to wait for it.
+  2. The game's own code, 59 % (d3d.ren 35 %, lithtech.exe 21 %), in hundreds of functions:
+     d3d.ren 0x1007b480 4.0 %, lithtech.exe 0x489270 3.2 %, d3d.ren 0x1007cbd4 2.8 %,
+     lithtech.exe 0x434360 2.7 %, d3d.ren 0x1007a6b0 2.0 %. Ways: nothing is known of the
+     registers in functions with jump tables, a larger limit for lifting small functions into
+     their callers, and hooks, each worth what its function takes.
+  3. The 29 ms left of the texture hitch (the other formats' pixels and mipmaps, the copy in
      `ddraw::load`) and the runs of 12 to 20 ms without a slow call (the game's code: which
      function is not known).
-  3. Our own code is 36 to 40 %: the hooks about 9 %, `d3d::draw` with the vertices 5 %,
-     `flush_batch` with the driver 3 %, the turn between threads 2 %, the rest in small parts.
-  4. Fullscreen and a real mouse cannot be run in the background: not measured.
+  4. Window messages took 10 % in one profile of three (probably the mouse over the window):
+     not looked into. Fullscreen and a real mouse cannot be run in the background: not measured.
 
 ### Memory over several missions (2026-12-28)
 

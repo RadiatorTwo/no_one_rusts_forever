@@ -40,7 +40,7 @@ use glow::HasContext;
 use recomp::rt::Cpu;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, mpsc};
 
 const OK: u32 = 0;
@@ -743,8 +743,12 @@ fn dev_end_scene(_: &mut Cpu) -> u32 {
 }
 
 fn dev_set_render_state(c: &mut Cpu) -> u32 {
-    let (k, v) = (arg(c, 1), arg(c, 2));
-    device().state.set(k as usize, v);
+    let (k, v) = (arg(c, 1) as usize, arg(c, 2));
+    let mut dev = device();
+    // (the legacy texture states are more than their own number)
+    if dev.state.rs.get(k) != Some(&v) || State::sets_texture_stage(k) {
+        dev.state.set(k, v);
+    }
     OK
 }
 
@@ -800,9 +804,7 @@ fn dev_get_texture_stage_state(c: &mut Cpu) -> u32 {
 fn dev_set_texture(c: &mut Cpu) -> u32 {
     let (stage, t) = (arg(c, 1) as usize, arg(c, 2));
     let s = surface_of(t);
-    if let Some(x) = device().state.tex.get_mut(stage) {
-        *x = s;
-    }
+    device().state.set_texture(stage, s);
     OK
 }
 
@@ -903,7 +905,7 @@ fn dev_draw_primitive_vb(c: &mut Cpu) -> u32 {
         return DDERR_INVALIDPARAMS;
     };
     with_seq(|seq| {
-        seq.extend((first..first.saturating_add(n)).filter(|&i| i < total));
+        seq.extend(first.min(total)..first.saturating_add(n).min(total));
         draw(kind, &layout, total, seq)
     });
     OK
@@ -1338,9 +1340,7 @@ fn dev7_get_light_enable(c: &mut Cpu) -> u32 {
 /// SetTexture(stage, IDirectDrawSurface7)
 fn dev7_set_texture(c: &mut Cpu) -> u32 {
     let (stage, s) = (arg(c, 1) as usize, arg(c, 2));
-    if let Some(x) = device().state.tex.get_mut(stage) {
-        *x = s;
-    }
+    device().state.set_texture(stage, s);
     OK
 }
 
@@ -1512,14 +1512,14 @@ const TOP_TEXTURE_ALPHA_OR_DIFFUSE: u32 = 100;
 /// The port models one active device. Its state survives a change of drawing thread,
 /// but CreateDevice replaces it all, including the transforms and lights.
 struct Device {
-    state: State,
+    state: Told,
     fixed: Fixed,
 }
 
 impl Device {
     fn new(target: u32, has_zbuffer: bool) -> Self {
         Self {
-            state: State::new(target, has_zbuffer),
+            state: Told::new(State::new(target, has_zbuffer)),
             fixed: Fixed::default(),
         }
     }
@@ -1545,6 +1545,49 @@ struct State {
     viewport: [u32; 4],
     viewport_obj: u32,
     target: u32,
+}
+
+/// The device's state, shared with the draw that reads it (2 KB, and hundreds of thousands of
+/// draws a second), and a number that every write to it changes: two draws with the same one
+/// have the same state.
+#[derive(Clone)]
+struct Told {
+    state: Arc<State>,
+    version: u64,
+}
+
+impl Told {
+    fn new(state: State) -> Told {
+        Told { state: Arc::new(state), version: Told::next() }
+    }
+
+    fn next() -> u64 {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        LAST.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
+impl Told {
+    fn set_texture(&mut self, stage: usize, surface: u32) {
+        if self.tex.get(stage).is_some_and(|&s| s != surface) {
+            self.tex[stage] = surface;
+        }
+    }
+}
+
+impl std::ops::Deref for Told {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for Told {
+    fn deref_mut(&mut self) -> &mut State {
+        self.version = Told::next();
+        Arc::make_mut(&mut self.state)
+    }
 }
 
 impl State {
@@ -1600,6 +1643,20 @@ impl State {
             viewport_obj: 0,
             target,
         }
+    }
+
+    /// Is render state `k` one of DirectX 5's that set stage 0's texture states (`set`)?
+    fn sets_texture_stage(k: usize) -> bool {
+        matches!(
+            k,
+            RS_TEXTUREHANDLE
+                | RS_TEXTUREADDRESS
+                | RS_TEXTUREADDRESSU
+                | RS_TEXTUREADDRESSV
+                | RS_TEXTUREMAG
+                | RS_TEXTUREMIN
+                | RS_TEXTUREMAPBLEND
+        )
     }
 
     /// SetRenderState: the legacy texture states of DirectX 5 set stage 0's, as Direct3D 6
@@ -1817,7 +1874,7 @@ fn draw(kind: u32, layout: &Layout, n: u32, seq: &[u32]) {
     }
     let (st, transform) = {
         let dev = device();
-        (dev.state, (!layout.rhw).then(|| dev.fixed.transform()))
+        (dev.state.clone(), (!layout.rhw).then(|| dev.fixed.transform()))
     };
     // The second set is the second stage drawn's: stage 2 after a bump mapping stage.
     let second = if matches!(
@@ -1891,7 +1948,7 @@ fn draw(kind: u32, layout: &Layout, n: u32, seq: &[u32]) {
 
 /// Hand vertices to the batch: flat shading (each primitive of `per` vertices takes its first
 /// vertex's colours), full-screen widening, then the draw.
-fn draw_vertices(st: &State, mode: u32, per: usize, vs: &mut [Vertex]) {
+fn draw_vertices(st: &Told, mode: u32, per: usize, vs: &mut [Vertex]) {
     if st.rs[RS_SHADEMODE] == 1 {
         for p in vs.chunks_mut(per) {
             let (d, s) = (p[0].diffuse, p[0].specular);
@@ -1904,9 +1961,17 @@ fn draw_vertices(st: &State, mode: u32, per: usize, vs: &mut [Vertex]) {
     if vs.is_empty() {
         return;
     }
+    let of = BatchOf { version: st.version, mode, stamp: ddraw::last_stamp() };
+    // (`VIEW`: no new scene since, which may have another size)
+    let joined = VIEW.get().is_some()
+        && RENDER.with_borrow_mut(|r| r.as_mut().is_some_and(|r| r.join(of, vs)));
+    if joined {
+        return;
+    }
     with_render(st.target, |r, gl| {
         r.full_screen(vs);
-        r.draw(gl, st, mode, vs)
+        r.draw(gl, st, mode, vs);
+        r.batch_of = Some(of);
     });
 }
 
@@ -2453,6 +2518,8 @@ struct Render {
     params: HashMap<glow::Texture, [i32; 5]>,
     /// draws not sent to GL yet: consecutive ones with the same state are drawn as one
     batch: Option<(Pipe, Vec<Vertex>)>,
+    /// what the last draw in `batch` was drawn with (`join`)
+    batch_of: Option<BatchOf>,
     /// the last batch's buffer, for the next (no allocation at each batch)
     spare: Vec<Vertex>,
     /// the pixels on their way between the target and GL (megabytes: kept, not allocated anew)
@@ -2469,6 +2536,15 @@ struct Render {
     changed: Option<glow::Texture>,
     /// draws `copy_exact`'s copies, made with the first: program, `dst`, `src`, `rows`
     copier: Option<Copier>,
+}
+
+/// What a draw's state comes from: the device's (`Told::version`), the kind of primitives, and
+/// the pixels of all surfaces (`ddraw::last_stamp`: the textures' and the target's).
+#[derive(Clone, Copy, PartialEq)]
+struct BatchOf {
+    version: u64,
+    mode: u32,
+    stamp: u32,
 }
 
 struct Copier {
@@ -3388,6 +3464,7 @@ impl Render {
                 applied: None,
                 params: HashMap::new(),
                 batch: None,
+                batch_of: None,
                 spare: Vec::new(),
                 moving: Vec::new(),
                 part: None,
@@ -4289,8 +4366,25 @@ impl Render {
         self.queue(gl, pipe, &quad);
     }
 
+    /// Add a draw to the waiting ones if nothing it comes from has changed since the last of
+    /// them: no state to work out, no texture or target to look up. Not the 2D ones, which may
+    /// be smoothed each by its own corners (`enlarged`).
+    fn join(&mut self, of: BatchOf, verts: &mut [Vertex]) -> bool {
+        if self.batch_of != Some(of) || self.batch.as_ref().is_none_or(|(p, _)| p.depth.is_none()) {
+            return false;
+        }
+        self.full_screen(verts);
+        if let Some((_, v)) = &mut self.batch {
+            v.extend_from_slice(verts);
+        }
+        self.ahead = true;
+        self.read = false;
+        true
+    }
+
     /// Queue vertices to draw with `pipe`: they join the waiting ones when its state is theirs.
     fn queue(&mut self, gl: &glow::Context, pipe: Pipe, verts: &[Vertex]) {
+        self.batch_of = None;
         match &mut self.batch {
             Some((p, v)) if *p == pipe => v.extend_from_slice(verts),
             _ => {
@@ -4546,6 +4640,7 @@ impl Render {
 
     /// Draw the waiting draws.
     fn flush_batch(&mut self, gl: &glow::Context) {
+        self.batch_of = None;
         let Some((pipe, verts)) = self.batch.take() else {
             return;
         };
@@ -5215,6 +5310,67 @@ mod tests {
         free(p);
     }
 
+    /// Draws whose state has not changed are added to the waiting ones without a look at it
+    /// (`join`), and whatever does change is seen: a state, a state set back, the texture's
+    /// pixels, another texture, the target's pixels.
+    #[cfg(windows)]
+    #[test]
+    fn draws_join_while_nothing_changes() {
+        let _guard = lock(&DEVICE_TEST);
+        let mut call = caller();
+        if !gl::make() {
+            return;
+        }
+        let p = alloc(0x400);
+        let target = surface(&mut call, p, (W, H), ddraw::RGB565);
+        let arts = [0, 1].map(|_| surface(&mut call, p, (8, 8), ddraw::RGB565));
+        let mut s = Scene::new(&mut call, target, p);
+        let paint = |s: &mut Scene<_>, art: u32, c: u16| {
+            s.lock(art, None, |a, pitch| {
+                (0..64).for_each(|k| mem().wr16(a + k / 8 * pitch + k % 8 * 2, c));
+            });
+        };
+        paint(&mut s, arts[0], 0xf800);
+        paint(&mut s, arts[1], 0x001f);
+        s.fill(target, None, 0);
+        let dev = s.dev;
+        let waiting = || {
+            RENDER.with_borrow(|r| r.as_ref().and_then(|r| r.batch.as_ref()).map_or(0, |b| b.1.len()))
+        };
+        (s.call)(dev_set_render_state, &[dev, RS_ZENABLE as u32, 1]);
+        (s.call)(dev_set_render_state, &[dev, RS_ZFUNC as u32, 8]);
+        (s.call)(dev7_set_texture, &[dev, 0, arts[0]]);
+        let column = |k: i32| [4 * k, 0, 4 * k + 4, H];
+        s.draw(column(0), 0xffff_ffff);
+        s.draw(column(1), 0xffff_ffff);
+        // the same again is no change
+        (s.call)(dev7_set_texture, &[dev, 0, arts[0]]);
+        (s.call)(dev_set_render_state, &[dev, RS_ZFUNC as u32, 8]);
+        s.draw(column(2), 0xffff_ffff);
+        assert_eq!(waiting(), 18, "one batch");
+        // the texture's pixels, with no call to the device
+        paint(&mut s, arts[0], 0x07e0);
+        s.draw(column(3), 0xffff_ffff);
+        assert_eq!(waiting(), 6);
+        (s.call)(dev7_set_texture, &[dev, 0, arts[1]]);
+        s.draw(column(4), 0xffff_ffff);
+        // added to what is there
+        for (k, v) in [(RS_ALPHABLENDENABLE, 1), (RS_SRCBLEND, 2), (RS_DESTBLEND, 2)] {
+            (s.call)(dev_set_render_state, &[dev, k as u32, v]);
+        }
+        s.draw(column(0), 0xffff_ffff);
+        (s.call)(dev_set_render_state, &[dev, RS_ALPHABLENDENABLE as u32, 0]);
+        s.draw(column(1), 0xffff_ffff);
+        let row = |px: Vec<u16>| (0..6).map(|k| px[4 * k + 1]).collect::<Vec<_>>();
+        assert_eq!(row(s.pixels(target)), [0xf81f, 0x001f, 0xf800, 0x07e0, 0x001f, 0]);
+        // the target written by DirectDraw: the next draw is over the new pixels
+        s.draw(column(2), 0xffff_ffff);
+        s.fill(target, None, 0xffff);
+        s.draw(column(5), 0xffff_ffff);
+        assert_eq!(row(s.pixels(target)), [0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0x001f]);
+        free(p);
+    }
+
     /// How the last draw was cut out.
     #[cfg(windows)]
     fn last_cut() -> Cut {
@@ -5612,7 +5768,7 @@ mod tests {
         call(dev_set_render_state, &[dev, RS_TEXTUREMAPBLEND as u32, 2]);
         call(dev_set_texture_stage_state, &[dev, 0, TSS_ADDRESS as u32, 3]);
         {
-            let st = device().state;
+            let st = device().state.clone();
             let t = &st.tss[0];
             assert_eq!([t[TSS_COLOROP], t[TSS_COLORARG1], t[TSS_COLORARG2]], [4, 2, 0]);
             assert_eq!(t[TSS_ALPHAOP], TOP_TEXTURE_ALPHA_OR_DIFFUSE);

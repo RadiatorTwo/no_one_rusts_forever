@@ -502,8 +502,14 @@ pub fn memory() -> (usize, u64) {
 /// A new value for `Surface::stamp`, unique among all surfaces (a surface made where a freed
 /// one was is not taken for it).
 fn next_stamp() -> u32 {
-    static GEN: AtomicU32 = AtomicU32::new(0);
-    GEN.fetch_add(1, Ordering::Relaxed) + 1
+    LAST_STAMP.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+static LAST_STAMP: AtomicU32 = AtomicU32::new(0);
+
+/// While this stays the same no surface's pixels were written, and none was made or freed.
+pub fn last_stamp() -> u32 {
+    LAST_STAMP.load(Ordering::Relaxed)
 }
 
 /// The latest stamp given out: texture surfaces written after it have larger ones
@@ -1108,6 +1114,7 @@ fn release_surface(this: u32) -> u32 {
                 break;
             }
         }
+        next_stamp();
         if d.primary == this {
             d.primary = 0;
         }

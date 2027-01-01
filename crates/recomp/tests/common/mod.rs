@@ -83,6 +83,11 @@ impl Guest {
         }
     }
 
+    /// Where snippet `k` is.
+    pub fn address(&self, k: usize) -> u32 {
+        self.addr[k]
+    }
+
     /// cdecl call of snippet `k` with dword arguments; returns the CPU afterwards.
     pub fn call(&self, k: usize, args: &[u32]) -> Cpu {
         self.call_with(k, args, |_| {})

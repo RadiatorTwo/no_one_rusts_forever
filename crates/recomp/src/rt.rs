@@ -50,6 +50,27 @@ pub struct Cpu {
     pub catch_to: u32,
     pub catch_esp: u32,
     pub catch_ebp: u32,
+    /// `POLL`'s address
+    pub poll: *const std::sync::atomic::AtomicU32,
+    /// the functions last called through a pointer (`Called`)
+    pub called: Box<[Called; CALLED]>,
+}
+
+/// A function called through a pointer, found: generated code looks here before it asks
+/// `rt_lookup`, at the place `address / 16` (functions start at multiples of 16).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Called {
+    pub addr: u32,
+    pub f: usize,
+}
+
+/// How many `Cpu::called` holds (a power of two).
+pub const CALLED: usize = 1024;
+
+/// An address's place in `Cpu::called`.
+fn called_at(addr: u32) -> usize {
+    (addr >> 4) as usize & (CALLED - 1)
 }
 
 /// `Cpu::stop`: return all the way out of guest code.
@@ -92,6 +113,12 @@ impl Cpu {
             catch_to: 0,
             catch_esp: 0,
             catch_ebp: 0,
+            poll: &POLL,
+            // (an address that belongs in another place: found nowhere)
+            called: Box::new(std::array::from_fn(|k| Called {
+                addr: ((k as u32 + 1) % CALLED as u32) << 4,
+                f: 0,
+            })),
             ac: 0,
             id: 0,
         }
@@ -378,17 +405,17 @@ impl Dispatch {
     }
 }
 
-/// The function to run for a guest address: a recompiled function, or the foreign stub,
-/// which passes the address on to `rt_foreign`.
+/// The function to run for a guest address: a recompiled function (remembered in
+/// `Cpu::called`), or the foreign stub, which passes the address on to `rt_foreign`.
 pub extern "C" fn rt_lookup(cpu: *mut Cpu, addr: u32) -> *const u8 {
     let d = DISPATCH.get().expect("dispatch table not set");
-    if let Some(&p) = d.dense.get(addr.wrapping_sub(d.dense_base) as usize) {
-        if p != 0 {
-            return p as *const u8;
+    let near = d.dense.get(addr.wrapping_sub(d.dense_base) as usize);
+    let found = near.copied().filter(|&p| p != 0);
+    match found.or_else(|| d.far.get(addr)) {
+        Some(f) => {
+            unsafe { (&mut *cpu).called[called_at(addr)] = Called { addr, f } };
+            f as *const u8
         }
-    }
-    match d.far.get(addr) {
-        Some(p) => p as *const u8,
         None => {
             unsafe { (*cpu).foreign = addr };
             d.foreign_stub as *const u8
