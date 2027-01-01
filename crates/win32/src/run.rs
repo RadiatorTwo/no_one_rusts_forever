@@ -159,6 +159,7 @@ fn start() -> u32 {
             st.lift_ms,
             st.compile_ms
         );
+        eprintln!("compiled: {}", st.flags);
     }
     // (a function Cranelift refused runs into "not supported yet" when called)
     for (addr, e) in &st.failed {

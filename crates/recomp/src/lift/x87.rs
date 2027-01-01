@@ -12,10 +12,13 @@
 //! with fxch or fld st(i): a fistp qword finds it only in the slot fild loaded it into (it
 //! checks the double's bits, so a moved value gives the rounded one: integers beyond 2^53).
 
-use super::{Lifter, mf, ty};
+use super::flow::FSW;
+use super::{Body, Lifter, mf, ty};
 use crate::rt::{Cpu, FpuOp, X87};
 use cranelift_codegen::ir::{
-    Endianness, InstBuilder, Value, condcodes::FloatCC, condcodes::IntCC, types::*,
+    Endianness, InstBuilder, InstructionData, Opcode, Value, ValueDef,
+    condcodes::{FloatCC, IntCC},
+    types::*,
 };
 use iced_x86::{Instruction, MemorySize, Mnemonic, OpKind, Register};
 use std::mem::offset_of;
@@ -23,6 +26,11 @@ use std::mem::offset_of;
 const C0: i64 = 0x100;
 const C2: i64 = 0x400;
 const C3: i64 = 0x4000;
+
+/// C0, C2 and C3 in ah after `fnstsw ax`.
+pub const AH_C0: u8 = 0x01;
+pub const AH_C2: u8 = 0x04;
+pub const AH_C3: u8 = 0x40;
 
 pub fn is_x87(m: Mnemonic) -> bool {
     use Mnemonic::*;
@@ -106,6 +114,27 @@ pub fn is_x87(m: Mnemonic) -> bool {
     )
 }
 
+/// The comparisons that set the status word's condition codes.
+pub fn compares_fsw(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Fcom | Fcomp | Fucom | Fucomp | Ficom | Ficomp | Fcompp | Fucompp | Ftst
+    )
+}
+
+/// Whether an instruction rounds (or converts) as the control word says.
+pub fn rounds(i: &Instruction) -> bool {
+    use Mnemonic::*;
+    match i.mnemonic() {
+        Fadd | Faddp | Fiadd | Fsub | Fsubp | Fisub | Fsubr | Fsubrp | Fisubr | Fmul | Fmulp
+        | Fimul | Fdiv | Fdivp | Fidiv | Fdivr | Fdivrp | Fidivr | Fsqrt | Frndint | Fist
+        | Fistp => true,
+        Fst | Fstp => i.op0_kind() == OpKind::Memory && i.memory_size() == MemorySize::Float32,
+        _ => false,
+    }
+}
+
 /// Why an x87 instruction cannot be lifted, if it cannot (operand forms the game never uses).
 pub fn unsupported(i: &Instruction) -> Option<String> {
     use MemorySize::*;
@@ -120,6 +149,30 @@ pub fn unsupported(i: &Instruction) -> Option<String> {
     }
     None
 }
+
+/// A comparison by the relations it is true for: less (1), equal (2), greater (4), not
+/// comparable (8). None: for none or all.
+const RELATIONS: [Option<FloatCC>; 16] = {
+    use FloatCC::*;
+    [
+        None,
+        Some(LessThan),
+        Some(Equal),
+        Some(LessThanOrEqual),
+        Some(GreaterThan),
+        Some(OrderedNotEqual),
+        Some(GreaterThanOrEqual),
+        Some(Ordered),
+        Some(Unordered),
+        Some(UnorderedOrLessThan),
+        Some(UnorderedOrEqual),
+        Some(UnorderedOrLessThanOrEqual),
+        Some(UnorderedOrGreaterThan),
+        Some(NotEqual),
+        Some(UnorderedOrGreaterThanOrEqual),
+        None,
+    ]
+};
 
 /// The x87 registers held in Cranelift values during a straight run of instructions.
 #[derive(Default)]
@@ -166,7 +219,6 @@ impl Lifter<'_, '_> {
         self.xc.d = 0;
         self.xc.base = None;
         self.usual87 = false;
-        self.near24 = false;
         // the end of a run's 0xc7f version: the SSE rounding as it was
         if let Some(old) = self.rz.take() {
             self.b.ins().call(self.refs.mxcsr_set, &[old]);
@@ -174,7 +226,7 @@ impl Lifter<'_, '_> {
     }
 
     /// Write the cached registers back to `Cpu::st` and keep them: on a side way that leaves
-    /// the run's version (`leave24`), the main way goes on with the cache as it is.
+    /// the fast body (`leave24`), the main way goes on with the cache as it is.
     fn x87_write_back(&mut self) {
         let (d, base) = (self.xc.d, self.xc.base);
         for r in 0..8i64 {
@@ -203,8 +255,13 @@ impl Lifter<'_, '_> {
         }
     }
 
-    /// The mode in a run's version for 24 bits to nearest (`Lifter::near24`): known but for
-    /// the control word itself (the general way's last resort, `rt_fpu_round`, takes it).
+    /// Is the control word 24 bits to nearest?
+    pub(super) fn is_near24(&mut self) -> Value {
+        self.b.use_var(self.mode_vars[3])
+    }
+
+    /// The mode in the fast body: known but for the control word itself (the general way's last
+    /// resort, `rt_fpu_round`, takes it).
     fn mode_near24(&mut self) -> Mode {
         let cw = self.fcw();
         let cw = self.b.ins().uextend(I32, cw);
@@ -338,7 +395,13 @@ impl Lifter<'_, '_> {
         self.add_top(-1);
         self.set_st(0, v);
     }
+    /// The register popped is empty: what it held is not written back (only an fdecstp would
+    /// find it again, as an empty register, which reads as no number).
     fn fpop(&mut self) {
+        if self.xc.enabled {
+            let r = self.place(0);
+            self.xc.vals[r] = None;
+        }
         self.add_top(1);
     }
 
@@ -365,6 +428,11 @@ impl Lifter<'_, '_> {
         self.b.use_var(self.fsw)
     }
     fn set_fsw(&mut self, v: Value) {
+        let v = if self.out & FSW == 0 {
+            self.iconst(I16, 0)
+        } else {
+            v
+        };
         self.b.def_var(self.fsw, v);
     }
 
@@ -381,7 +449,7 @@ impl Lifter<'_, '_> {
             MemorySize::Int16 => {
                 let v = self.load(a, 2);
                 let v = self.b.ins().sextend(I32, v);
-                if self.near24 {
+                if self.body == Body::Fast {
                     // 16 bits are a float's value: the float for `floats32`
                     let f = self.b.ins().fcvt_from_sint(F32, v);
                     self.b.ins().fpromote(F64, f)
@@ -419,6 +487,9 @@ impl Lifter<'_, '_> {
     // ---- conversions -----------------------------------------------------------------------
     /// Round to an integer as the control word's rounding mode says.
     fn round_rc(&mut self, v: Value) -> Value {
+        if self.body == Body::Fast || self.usual87 {
+            return self.b.ins().nearest(v);
+        }
         let cw = self.fcw();
         let rc = self.b.ins().ushr_imm_u(cw, 10);
         let rc = self.b.ins().band_imm_u(rc, 3);
@@ -470,6 +541,11 @@ impl Lifter<'_, '_> {
         if self.rz.is_some() {
             return self.arith_rz(op, x, y);
         }
+        if self.body == Body::Careful {
+            let cw = self.fcw();
+            let cw = self.b.ins().uextend(I32, cw);
+            return self.fpu_round(op, x, y, cw);
+        }
         let fast = match op {
             FpuOp::Add => self.b.ins().fadd(x, y),
             FpuOp::Sub => self.b.ins().fsub(x, y),
@@ -488,11 +564,11 @@ impl Lifter<'_, '_> {
         if self.usual87 {
             return fast;
         }
-        if self.near24 && matches!(op, FpuOp::Round) {
+        if self.body == Body::Fast && matches!(op, FpuOp::Round) {
             // a store to nearest: the SSE's conversion is the FPU's, for every double
             return fast;
         }
-        if self.near24 {
+        if self.body == Body::Fast {
             return self.arith24(op, x, y, fast);
         }
         let md = self.mode();
@@ -536,30 +612,30 @@ impl Lifter<'_, '_> {
         let (ok, r) = self.round24(op, x, y, s, cw);
         self.b.ins().brif(ok, done, &[r.into()], call_blk, &[]);
         self.b.switch_to_block(call_blk);
-        let o = self.iconst(I32, op as i64);
-        let call = self.b.ins().call(self.refs.fpu_round, &[o, x, y, cw]);
-        let r = self.b.inst_results(call)[0];
+        let r = self.fpu_round(op, x, y, cw);
         self.b.ins().jump(done, &[r.into()]);
         self.b.switch_to_block(done);
         self.b.block_params(done)[0]
     }
 
-    /// x op y in a run's version for 24 bits to nearest (`Lifter::near24`); `fast` is the
+    /// x op y by the host's helper, for every control word and every number.
+    fn fpu_round(&mut self, op: FpuOp, x: Value, y: Value, cw: Value) -> Value {
+        let o = self.iconst(I32, op as i64);
+        let call = self.b.ins().call(self.refs.fpu_round, &[o, x, y, cw]);
+        self.b.inst_results(call)[0]
+    }
+
+    /// x op y in the fast body, for 24 bits to nearest (`Body::Fast`); `fast` is the
     /// double operation. The x87 values there are floats promoted wherever they can be (a
     /// float loaded, a result, a constant, a 16-bit integer), and an operation on two of them
     /// is the float operation and a test of its result (`floats32`), nothing converted or
     /// rounded and no other way joining: where the float operation is not the FPU's (a result
-    /// outside a float's normal numbers), the run goes on in its careful version, from this
+    /// outside a float's normal numbers), the function goes on in its careful body, from this
     /// instruction (`leave24`). With an operand that is no float promoted (a double loaded, a
     /// register from before the run) it is the double operation rounded (`floats`,
     /// `round24_between`, `round24`, `rt_fpu_round`), the result a float again.
     fn arith24(&mut self, op: FpuOp, x: Value, y: Value, fast: Value) -> Value {
         let md = self.mode_near24();
-        if self.slow24 {
-            let o = self.iconst(I32, op as i64);
-            let call = self.b.ins().call(self.refs.fpu_round, &[o, x, y, md.cw]);
-            return self.b.inst_results(call)[0];
-        }
         let (zero_blk, leave, done) = (
             self.b.create_block(),
             self.b.create_block(),
@@ -607,9 +683,7 @@ impl Lifter<'_, '_> {
             let (ok, r) = self.round24(op, x, y, fast, md.cw);
             self.b.ins().brif(ok, slow_done, &[r.into()], call_blk, &[]);
             self.b.switch_to_block(call_blk);
-            let o = self.iconst(I32, op as i64);
-            let call = self.b.ins().call(self.refs.fpu_round, &[o, x, y, md.cw]);
-            let r = self.b.inst_results(call)[0];
+            let r = self.fpu_round(op, x, y, md.cw);
             self.b.ins().jump(slow_done, &[r.into()]);
             // the result, of 24 bits, as a float: itself if it is a float's normal number
             // above the smallest (which a smaller result becomes too) or zero
@@ -632,20 +706,14 @@ impl Lifter<'_, '_> {
         self.b.ins().fpromote(F64, r32)
     }
 
-    /// Leave a run's version for 24 bits to nearest at the current instruction, nothing of
-    /// it done yet: the cached registers written back, on in the run's careful version
-    /// (`Lifter::slow24`), which does this instruction again, its own way.
+    /// Leave the fast body at the current instruction, nothing of it done yet: the cached
+    /// registers written back, on in the careful one (`Body::Careful`), which does this
+    /// instruction again, its own way.
     fn leave24(&mut self) {
         self.x87_write_back();
-        let to = match self.leaves.get(&self.at) {
-            Some(&b) => b,
-            None => {
-                let b = self.b.create_block();
-                self.b.set_cold_block(b);
-                self.leaves.insert(self.at, b);
-                b
-            }
-        };
+        let to = self
+            .careful_at(self.at)
+            .expect("the instruction being lifted");
         self.b.ins().jump(to, &[]);
     }
 
@@ -759,7 +827,6 @@ impl Lifter<'_, '_> {
     /// The float a double was made from by `fpromote` (a float loaded and stored again is
     /// that float: no rounding to test for).
     fn promoted(&self, v: Value) -> Option<Value> {
-        use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
         let ValueDef::Result(inst, _) = self.b.func.dfg.value_def(v) else {
             return None;
         };
@@ -1146,6 +1213,8 @@ impl Lifter<'_, '_> {
     /// fcom and friends: C3 C2 C0 = 000 (a > b), 001 (a < b), 100 (equal), 111 (unordered).
     fn compare_fsw(&mut self, a: Value, b: Value) {
         let (a, b) = self.as_floats(a, b);
+        // (without the cache every instruction may be reached from elsewhere)
+        self.compared = self.xc.enabled.then_some((a, b));
         let bit = |l: &mut Self, cc: FloatCC, mask: i64| {
             let c = l.b.ins().fcmp(cc, a, b);
             let c = l.b.ins().uextend(I16, c);
@@ -1154,15 +1223,64 @@ impl Lifter<'_, '_> {
         let c0 = bit(self, FloatCC::UnorderedOrLessThan, C0);
         let c2 = bit(self, FloatCC::Unordered, C2);
         let c3 = bit(self, FloatCC::UnorderedOrEqual, C3);
-        let sw = self.fsw();
-        let sw = self
-            .b
-            .ins()
-            .band_imm_u(sw, 0xffff & !(C0 | C2 | C3 | 0x200));
-        let sw = self.b.ins().bor(sw, c0);
-        let sw = self.b.ins().bor(sw, c2);
+        // (the exception bits, never set here, and C1 are 0)
+        let sw = self.b.ins().bor(c0, c2);
         let sw = self.b.ins().bor(sw, c3);
         self.set_fsw(sw);
+    }
+
+    /// `test ah, mask` of nothing but condition codes, of a comparison that is known?
+    pub(super) fn tests_ah(&self, i: &Instruction) -> bool {
+        self.in_ah.is_some()
+            && i.op0_kind() == OpKind::Register
+            && i.op0_register() == Register::AH
+            && i.op1_kind() == OpKind::Immediate8
+            && i.immediate8() & !(AH_C0 | AH_C2 | AH_C3) == 0
+            && !self.smc.imm.contains_key(&i.ip32())
+    }
+
+    /// Something of ah after `fnstsw ax` as one comparison of the two numbers: `is` says it of
+    /// the condition codes. Put together from the codes one by one it was ~25 instructions
+    /// and the branch on it.
+    pub(super) fn ah_flag(&mut self, is: impl Fn(u8) -> bool) -> Value {
+        let (a, b) = self.in_ah.expect("a comparison");
+        let codes = [AH_C0, AH_C3, 0, AH_C0 | AH_C2 | AH_C3];
+        let when = (0..4).filter(|&k| is(codes[k])).fold(0, |s, k| s | 1 << k);
+        self.relation(when, a, b)
+    }
+
+    /// Whether a is less than, equal to, greater than or not comparable with b (bits 0 to 3).
+    fn relation(&mut self, when: usize, a: Value, b: Value) -> Value {
+        match RELATIONS[when] {
+            Some(cc) => self.b.ins().fcmp(cc, a, b),
+            None => self.iconst(I8, (when != 0) as i64),
+        }
+    }
+
+    /// The comparison of floats that `v` is.
+    fn comparison(&self, v: Value) -> Option<(usize, Value, Value)> {
+        let dfg = &self.b.func.dfg;
+        let ValueDef::Result(inst, _) = dfg.value_def(v) else {
+            return None;
+        };
+        match dfg.insts[inst] {
+            InstructionData::FloatCompare {
+                args: [a, b], cond, ..
+            } => Some((RELATIONS.iter().position(|&r| r == Some(cond))?, a, b)),
+            _ => None,
+        }
+    }
+
+    /// Not `v`, for a comparison of floats (a branch on it stays one on the comparison).
+    pub(super) fn opposite(&mut self, v: Value) -> Option<Value> {
+        let (when, a, b) = self.comparison(v)?;
+        Some(self.relation(when ^ 15, a, b))
+    }
+
+    /// `v` or `w`, for comparisons of the same two floats.
+    pub(super) fn either(&mut self, v: Value, w: Value) -> Option<Value> {
+        let ((v, a, b), (w, c, d)) = (self.comparison(v)?, self.comparison(w)?);
+        ((a, b) == (c, d)).then(|| self.relation(v | w, a, b))
     }
 
     /// fcomi and friends set ZF, PF, CF like an unsigned integer compare (all three if unordered).
@@ -1226,7 +1344,7 @@ impl Lifter<'_, '_> {
                     {
                         f
                     } else if i.memory_size() == MemorySize::Float32
-                        && (self.usual87 || self.near24)
+                        && (self.usual87 || self.body == Body::Fast)
                     {
                         // to nearest: the SSE's conversion
                         self.b.ins().fdemote(F32, v)
@@ -1322,7 +1440,7 @@ impl Lifter<'_, '_> {
             Fchs | Fabs | Fsqrt | Frndint => {
                 let v = self.st(0);
                 // (of a float promoted: on the float, the float for `floats32`)
-                let f = self.promoted(v).filter(|_| self.near24);
+                let f = self.promoted(v).filter(|_| self.body == Body::Fast);
                 let r = match (m, f) {
                     (Fchs, Some(f)) => {
                         let f = self.b.ins().fneg(f);
@@ -1350,7 +1468,7 @@ impl Lifter<'_, '_> {
                     Fldlg2 => LOG10_2,
                     _ => LN_2,
                 };
-                let v = if matches!(m, Fld1 | Fldz) && self.near24 {
+                let v = if matches!(m, Fld1 | Fldz) && self.body == Body::Fast {
                     // (a float promoted: the float for `floats32`)
                     let f = self.b.ins().f32const(c as f32);
                     self.b.ins().fpromote(F64, f)
@@ -1397,6 +1515,9 @@ impl Lifter<'_, '_> {
                 let t = self.b.ins().ishl_imm_u(t, 11);
                 let v = self.b.ins().bor(sw, t);
                 self.wr(i, 0, v);
+                if i.op0_kind() == OpKind::Register {
+                    self.in_ah = self.compared;
+                }
             }
             Fnstcw => {
                 let v = self
@@ -1406,6 +1527,11 @@ impl Lifter<'_, '_> {
                 self.wr(i, 0, v);
             }
             Fldcw => {
+                if self.body == Body::Fast {
+                    // another body may go on from here
+                    self.x87_settle();
+                }
+                self.cw_changed = true;
                 let v = self.rd(i, 0, 2);
                 self.b
                     .ins()
@@ -1418,6 +1544,7 @@ impl Lifter<'_, '_> {
                 self.set_fsw(sw);
             }
             Fninit => {
+                self.cw_changed = true;
                 self.x87_settle();
                 let cw = self.iconst(I16, 0x37f);
                 self.b
@@ -1438,8 +1565,9 @@ impl Lifter<'_, '_> {
                 };
                 let a = self.addr(i);
                 self.x87_helper(op, Some(a));
+                self.cw_changed = true;
             }
-            Fincstp => self.fpop(),
+            Fincstp => self.add_top(1),
             Fdecstp => self.add_top(-1),
             Ffree | Fnop => {}
             _ => {

@@ -1056,6 +1056,19 @@ fn fpu_round(op: u32, x: f64, y: f64, cw: u32) -> f64 {
             _ => s,
         };
     }
+    // a store below a float's normal numbers: there a float's steps are all 2^-149 (exact in a
+    // double, and so are both products)
+    if op == FpuOp::Round as u32 && s.abs() < f32::MIN_POSITIVE as f64 {
+        let steps = s * 2f64.powi(149);
+        let steps = match rc {
+            1 => steps.floor(),
+            2 => steps.ceil(),
+            3 => steps.trunc(),
+            _ => steps.round_ties_even(),
+        };
+        // (none: a zero with the number's sign)
+        return (steps * 2f64.powi(-149)).copysign(s);
+    }
     let r = round24(s, err, rc);
     // a store beyond a float's range: as the FPU's masked overflow, infinity or the largest
     // float by the rounding (truncating: the largest; SSE's conversion gives the same)
@@ -1164,7 +1177,14 @@ mod far_tests {
             assert_eq!(far.get(a + 1), None, "{:#x}", a + 1);
         }
         // below, between and above them (the imports' thunks)
-        for a in [0, 0x40_1000, 0x5010_0000 - 4, 0x5080_0000, 0x7e00_0000, u32::MAX] {
+        for a in [
+            0,
+            0x40_1000,
+            0x5010_0000 - 4,
+            0x5080_0000,
+            0x7e00_0000,
+            u32::MAX,
+        ] {
             assert_eq!(far.get(a), None, "{a:#x}");
         }
     }

@@ -1,5 +1,6 @@
 //! Loops shaped like Motorhead's (Watcom), recompiled with the x87 cache (`lift::X87_CACHE`)
-//! and without, give the same memory and x87 registers; they compile at all (Cranelift's
+//! and without, give the same memory and leave the x87 stack empty (what a popped register
+//! last held is not kept: `x87::fpop`); they compile at all (Cranelift's
 //! verifier: a cached value used where it was not made). Needs no game files.
 
 mod common;
@@ -123,7 +124,7 @@ const SNIPPETS: [(&str, Snippet); 3] = [
     ("overlap", overlap),
 ];
 
-fn run(k: usize, seed: u64, cached: bool) -> (Vec<u8>, Vec<u64>) {
+fn run(k: usize, seed: u64, cached: bool) -> (Vec<u8>, u32) {
     recomp::lift::X87_CACHE.store(cached, std::sync::atomic::Ordering::Relaxed);
     let g = Guest::new(&SNIPPETS);
     let m = &g.mem;
@@ -138,10 +139,7 @@ fn run(k: usize, seed: u64, cached: bool) -> (Vec<u8>, Vec<u64>) {
         m.wr32(SCRATCH + 4 * j, 0);
     }
     let cpu = g.call(k, &[SCRATCH]);
-    (
-        m.slice(SCRATCH, 1024).to_vec(),
-        cpu.st.iter().map(|v| v.to_bits()).collect(),
-    )
+    (m.slice(SCRATCH, 1024).to_vec(), cpu.top)
 }
 
 #[test]
@@ -153,7 +151,7 @@ fn x87_loops() {
             let a = run(k, seed, false);
             let b = run(k, seed, true);
             assert!(a.0 == b.0, "snippet {k}, data {n}: memory differs");
-            assert!(a.1 == b.1, "snippet {k}, data {n}: x87 registers differ");
+            assert_eq!((a.1, b.1), (0, 0), "snippet {k}, data {n}: the x87 stack");
         }
     }
 }

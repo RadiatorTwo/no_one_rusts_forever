@@ -4,7 +4,7 @@
 //! relocations can be kept in a file (`compile_cached`), so later starts only link it.
 
 use crate::discover::{Code, Program};
-use crate::lift::{Lifter, Refs};
+use crate::lift::{Lifter, Refs, flow::Flow};
 use crate::rt::{self, Cpu, DISPATCH, Dispatch, Hook};
 use crate::smc::Smc;
 use cranelift_codegen::binemit::Reloc;
@@ -68,6 +68,8 @@ pub struct Stats {
     pub failed: Vec<(u32, String)>,
     pub lift_ms: u128,
     pub compile_ms: u128,
+    /// what functions hand each other in flags (`Flow::summary`; empty from the cache file)
+    pub flags: String,
     /// the machine code came from the cache file
     pub cached: bool,
 }
@@ -243,6 +245,8 @@ pub fn compile_cached(
             // lifting: one thread (the decoder's cache is shared)
             let mut lifted: Vec<(u32, FuncId, Function)> = Vec::with_capacity(prog.fns.len());
             let total = prog.fns.len();
+            let flow = Flow::of(prog, smc, code);
+            stats.flags = flow.summary();
             for (k, (&addr, f)) in prog.fns.iter().enumerate() {
                 if k % EVERY == 0 {
                     progress(Step::Lift, k, total);
@@ -270,7 +274,7 @@ pub fn compile_cached(
                     };
                     let mut get_fn =
                         |func: &mut Function, a: u32| module.declare_func_in_func(ids[&a], func);
-                    Lifter::new(b, f, prog, smc, &refs, &mut get_fn, tcfg)
+                    Lifter::new(b, f, prog, smc, &refs, &flow, &mut get_fn, tcfg)
                         .with_hooks(&hooked)
                         .lift(code)
                 };
@@ -731,7 +735,10 @@ mod key_tests {
         let two = with_hooks(&key, &[(0x1000, hook), (0x2000, hook)]);
         assert_eq!(two, with_hooks(&key, &[(0x2000, hook), (0x1000, hook)]));
         assert_ne!(two, with_hooks(&key, &[(0x1000, hook)]));
-        assert_ne!(two, with_hooks(&key, &[(0x1000, hook), (0x2000, hook), (0x3000, hook)]));
+        assert_ne!(
+            two,
+            with_hooks(&key, &[(0x1000, hook), (0x2000, hook), (0x3000, hook)])
+        );
         assert_ne!(two, with_hooks(&[8; 32], &[(0x1000, hook), (0x2000, hook)]));
     }
 }

@@ -254,19 +254,49 @@ lost; a new EXE compiles 15 to 30 s first, which a time limit must allow for.
   only pairs taken in turns compare): start of the day 294, with lookup, smoother and the
   first x87 change 378, with the hooks 475 and 478, with the float operations 509 to 527.
   The player's aim, as GUIDE 8a's: about 1000 on this computer. **Not reached.**
+- **Done (2027-01-01):** the lifter does for whole functions what it did for straight runs only
+  (`lift/flow.rs`, `lift::Body`, tests/bodies.rs):
+  - What is stored in and loaded from `Cpu` around a call or return: only registers that may
+    have changed (`flow::dirty`) and flags that somebody reads (`Flow`, over the whole program:
+    what each function reads of the flags it is entered with, and what it leaves as it was, are
+    kept apart; with both in one, one helper of the C library made 24 051 functions "read"
+    their caller's flags, now it is 160). Before, every call and return computed all flags and
+    wrote 16 fields. Assumed: who calls or jumps through a pointer in memory hands over no
+    flags and reads none afterwards.
+  - A function that rounds is there three times: for 24 bits to nearest (floats, no mode
+    asked), a careful one it goes to where a result is no normal float (and back at the next
+    loop head), and the general one. Loops in it change between them where the control word
+    does.
+  - `fcom`, `fnstsw ax`, `test ah, n` (or `sahf`) and the jump are one comparison (was ~25
+    instructions); popped x87 registers are not written back.
+  - Found by the new test: a store below a float's normal numbers was one unit off under the
+    truncating control words (`rt_fpu_round`; it rounded to 24 bits, then again).
+  - Pictures a second, old and new in turns: 416 -> 549 (EXE renamed), 452 -> 525 and 437 ->
+    479 (the EXE's real name), one more pair (413 -> 453) was disturbed by other programs; with
+    the sampler 476 -> 575. So 10 to 32 %, about 20 % on average, on a machine that was not
+    quiet: the same old EXE (`all1.exe`) gave 509 to 527
+    on 2026-12-30 and 442 that day. `--check-hooks`: 460 000 calls, 0 different. The picture
+    in the yard is right. Compiling everything (once per version, then from the cache) took
+    21 to 25 s instead of 17.
+  - Not checked: other missions than m01s03.
+- **Measure under the EXE's real name** (`target/perf/old/`, `new/no_one_rusts_forever.exe`): the
+  NVIDIA driver spent 2.8 % of the game thread's time under that name and 24 % under
+  `body3.exe` (it seems to work on a thread of its own only for the name it knows). Names of
+  our functions: only from a build with line tables (`--config
+  'profile.release.debug="line-tables-only"' --target-dir target/prof`, then `lines.py`); without
+  them a private function shows as the public one before it.
 - **Open**, by what they would bring:
-  1. The game's own code is 68 % of the game thread with the hooks (d3d.ren 35 %, lithtech.exe
-     32 %), and no function stands out any more: lithtech.exe 0x434360 5.1 %, 0x489270 3.9 %,
-     0x444820 and 0x444580 2 % each; d3d.ren's model code 0x1007cbd4 4.4 %, 0x1007b480 4.0 %,
-     0x1007a6b0 1.7 %, the cutting 0x10003c40 2.1 %. Ways: the lifter (in a function's machine
-     code a fifth of the samples were loads and stores of the stack frame, values that found
-     no register; the general version reads seven mode variables at every operation: one that
-     only calls `rt_fpu_round`, and a version of its own for 0xe3f), and further hooks, each
-     worth what its function takes.
+  1. The game's own code is 60 % of the game thread (d3d.ren 32 %, lithtech.exe 25 %), in
+     hundreds of functions: 0x489270 4.0 %, d3d.ren 0x1007cbd4 3.7 %, lithtech.exe 0x434360
+     3.6 %, d3d.ren 0x1007b480 3.6 %, 0x10003c40 and 0x1007a6b0 2.0 % each. Ways: float to
+     integer (`fistp`, `_ftol`) as the processor's own instruction, a call through a pointer
+     without `rt_lookup` (1.8 %), a larger limit for lifting small functions into their
+     callers, and hooks, each worth what its function takes.
   2. The 29 ms left of the texture hitch (the other formats' pixels and mipmaps, the copy in
      `ddraw::load`) and the runs of 12 to 20 ms without a slow call (the game's code: which
      function is not known).
-  3. Our Direct3D per draw call (about 5 %): 500 to 1000 calls a picture.
+  3. Our own code is 36 to 40 %: the hooks about 9 %, `d3d::draw` with the vertices 5 %,
+     `flush_batch` with the driver 3 %, the turn between threads 2 %, the rest in small parts.
   4. Fullscreen and a real mouse cannot be run in the background: not measured.
 
 ### Memory over several missions (2026-12-28)
