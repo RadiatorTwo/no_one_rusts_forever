@@ -302,8 +302,31 @@ lost; a new EXE compiles 15 to 30 s first, which a time limit must allow for.
     passes (`next_picture_at_a_refresh` is timing: it failed once beside other test runs,
     never alone). Not checked: other missions than m01s03, Linux (only `recomp` was compiled
     for it).
+- **Done (2027-01-02):** OpenGL is called on a thread of its own beside the game's (`d3d.rs`, "the
+  drawing thread"; `draw_thread.rs`; `--draw-thread=0` the way without). 660 -> 724 pictures a
+  second, three runs each in turns, the new one ahead in every pair; the game's thread 4.82 -> 4.33
+  million cycles a picture (-10 %).
+  - The game's thread copies a draw's vertices out of the game's memory as they are (`Work::take`)
+    and goes on; making lists of them, transforming them, the state, GL and handing the picture
+    to the present thread are the other one's. That works 0.1 to 0.2 ms a picture, so there is
+    room in it. At most one picture is on its way (a flip waits for the one before), and with
+    VSync a flip waits as before: no delay added.
+  - The drawing thread never reads the game's memory on its own: what moves pixels (a texture not
+    loaded yet, a target DirectDraw wrote, a Lock of the picture) is done while the game's thread
+    waits (`now`). In a level that is next to nothing: 0.02 textures a picture, no read-backs
+    (`--readback-log` counts textures and blit sources too now).
+  - Less than the 20 % hoped for: the driver has threads of its own, so GL's calls alone were
+    5 to 6 %; the vertices brought the rest. The whole fill of the back buffer, at every picture,
+    first made both threads wait for each other and ate the gain.
+  - The Direct3D tests run with and without the thread (`twice`); new: `many_draws_in_their_order`,
+    draw_thread.rs's own. `--check-hooks` 520 000 calls, 0 different. Looked at: title, menus,
+    loading, the cutscene, play with HUD, a video, VSync, a small window without anti-aliasing.
+    Not checked: other missions than m01s03, Linux, fullscreen.
+- To compare two versions on a machine that is not quiet: `msper.py` sets the milliseconds a picture
+  of each module side by side; the game's own code must be the same in both, else the difference
+  is the machine's.
 - `--picture-log` has a column `kcycles`: thousands of cycles the game's thread worked on the
-  picture. It compares better than pictures a second on a machine that is not quiet. The
+  picture, and since 2027-01-02 `drawing`: the drawing thread's milliseconds. It compares better than pictures a second on a machine that is not quiet. The
   scripted walk does not compare: its keys go by the clock, so the player ends up elsewhere
   depending on the time of loading (another view, 25 % more or less work).
 - **Measure under the EXE's real name** (`target/perf/old/`, `new/no_one_rusts_forever.exe`): the
@@ -313,10 +336,9 @@ lost; a new EXE compiles 15 to 30 s first, which a time limit must allow for.
   'profile.release.debug="line-tables-only"' --target-dir target/prof`, then `lines.py`); without
   them a private function shows as the public one before it.
 - **Open**, by what they would bring (profile of 2027-01-01 after the second round):
-  1. A thread of its own for drawing: `d3d::draw` with the vertices 6 %, `flush_batch` 3.5 %,
-     the driver 8 %, `gl::stage` 1 to 7 % (it waits for a lock in the driver while the present
-     thread shows a picture). Up to about 20 %, the largest single step left. What reads the
-     picture back (Lock, Blt) has to wait for it.
+  1. What is left of drawing on the game's thread, about 5 %: the copy of the state for each batch
+     (2 KB, 1 %), waking the drawing thread (0.8 %), a draw's own way (2.5 %). `ddraw::s_blt`
+     1.3 % in one line (ddraw.rs, the read of the source).
   2. The game's own code, 59 % (d3d.ren 35 %, lithtech.exe 21 %), in hundreds of functions:
      d3d.ren 0x1007b480 4.0 %, lithtech.exe 0x489270 3.2 %, d3d.ren 0x1007cbd4 2.8 %,
      lithtech.exe 0x434360 2.7 %, d3d.ren 0x1007a6b0 2.0 %. Ways: nothing is known of the

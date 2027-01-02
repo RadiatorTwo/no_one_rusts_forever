@@ -1,9 +1,10 @@
 //! `--picture-log=file` (a test switch): one line per picture shown, to find out why the frame
 //! rate drops now and then. A line (tab-separated, a header first): the time since the first
 //! picture, the picture's time (since the one before), waited for the pace, handed over, Glide's
-//! draws and vertices, then the game's kind of picture and its own counters, last the thousands
-//! of cycles the game's thread worked on it (Windows: not those it waited or another program had
-//! its core, so it compares on a machine that is not quiet). From motorhead_rust, where it showed that the drops follow the geometry the game draws.
+//! draws and vertices, then the game's kind of picture and its own counters, the thousands of
+//! cycles the game's thread worked on it (Windows: not those it waited or another program had its
+//! core, so it compares on a machine that is not quiet), last how long the drawing thread worked
+//! (`d3d.rs`; on the picture before, mostly: the longer of the two is the limit). From motorhead_rust, where it showed that the drops follow the geometry the game draws.
 //!
 //! The game adds what only it knows: a letter for the kind of picture (`kind`: a logic frame, a
 //! picture between...) and counters (`columns` names them once, `count` adds to them for the
@@ -83,6 +84,13 @@ pub(super) fn draw(vertices: usize) {
     VERTICES.fetch_add(vertices as u64, Relaxed);
 }
 
+/// The time the drawing thread worked since the last picture.
+static DRAWING: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn drawing(d: Duration) {
+    DRAWING.fetch_add(d.as_nanos() as u64, Relaxed);
+}
+
 /// A picture was shown, after waiting `paced` for its turn and `handed` handing it to the
 /// window: one line.
 pub(super) fn picture(paced: Duration, handed: Duration) {
@@ -94,7 +102,7 @@ pub(super) fn picture(paced: Duration, handed: Duration) {
     if l.lines == 0 {
         let _ = writeln!(
             l.out,
-            "t_ms\tms\tpaced\thanded\tdraws\tvertices\tkind\t{}kcycles",
+            "t_ms\tms\tpaced\thanded\tdraws\tvertices\tkind\t{}kcycles\tdrawing",
             names.iter().map(|n| format!("{n}\t")).collect::<String>()
         );
         l.cycles = thread_cycles();
@@ -117,7 +125,8 @@ pub(super) fn picture(paced: Duration, handed: Duration) {
         let _ = write!(l.out, "\t{}", g.swap(0, Relaxed));
     }
     let cycles = thread_cycles();
-    let _ = writeln!(l.out, "\t{}", (cycles - l.cycles) / 1000);
+    let drawing = Duration::from_nanos(DRAWING.swap(0, Relaxed));
+    let _ = writeln!(l.out, "\t{}\t{:.3}", (cycles - l.cycles) / 1000, ms(drawing));
     l.cycles = cycles;
     l.last = now;
     l.lines += 1;

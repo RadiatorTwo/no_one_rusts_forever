@@ -842,18 +842,29 @@ pub fn gl_here() -> bool {
     if SHARED.with_borrow(|s| s.is_some()) {
         return true;
     }
+    let context = take_context();
+    let got = context.is_some();
+    context.into_iter().for_each(use_context);
+    got
+}
+
+/// A context sharing the window's, for a thread (`use_context`): made here on the window's
+/// thread, else one of `SPARE` (waiting for the window's thread to make one if none is left).
+/// None before the window exists.
+pub fn take_context() -> Option<super::gl::SharedParts> {
+    if on_main() {
+        return with_host(|h| h.app.gl.as_ref().map(|g| g.share()));
+    }
     if !WINDOW_UP.load(Ordering::Relaxed) {
-        return false;
+        return None;
     }
     let mut spare = SPARE.lock().unwrap();
     loop {
         if CLOSING.load(Ordering::SeqCst) {
-            return false;
+            return None;
         }
         if let Some(p) = spare.pop() {
-            drop(spare);
-            SHARED.set(Some(p.make_current()));
-            return true;
+            return Some(p);
         }
         // made at the window thread's next pump
         spare = SPARE_CV
@@ -863,9 +874,15 @@ pub fn gl_here() -> bool {
     }
 }
 
-/// Does this thread have its GL context already (the window's thread, or one sharing it)?
+/// This thread draws with `context` from now on (`close_here` gives it back).
+pub fn use_context(context: super::gl::SharedParts) {
+    SHARED.set(Some(context.make_current()));
+}
+
+/// Does this thread have its GL context already (the window's thread, or one sharing it), or a
+/// thread that draws for it?
 pub fn gl_ready_here() -> bool {
-    on_main() || SHARED.with_borrow(|s| s.is_some())
+    on_main() || super::d3d::draws_beside() || SHARED.with_borrow(|s| s.is_some())
 }
 
 /// The window's thread: one context sharing its own kept ready for another thread.
@@ -914,7 +931,7 @@ pub fn close_gl() {
 /// deleted, and its context kept for the next thread; when the program ends the context is
 /// deleted, and the window's too, after those sharing it.
 pub fn close_here() {
-    if SHARED.with_borrow(|s| s.is_some()) {
+    if super::d3d::draws_beside() || SHARED.with_borrow(|s| s.is_some()) {
         super::d3d::thread_gone();
     }
     if let Some(s) = SHARED.take() {
@@ -1010,7 +1027,7 @@ static OTHER_SHOWN: Mutex<Option<(glow::Texture, u32, u32, bool, f32)>> = Mutex:
 
 /// Whether pictures rendered by Glide are shown by the present thread (`--present=0`:
 /// by the game's thread, as before).
-fn present_thread() -> bool {
+pub fn present_thread() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| recomp::config::env("PRESENT").is_none_or(|v| v != "0"))
 }
@@ -1062,6 +1079,7 @@ fn start_present(gl: &Gl) {
 /// Wait until the present thread has shown the picture handed to it (before the window's
 /// thread draws into the window itself or resizes it).
 pub fn present_wait() {
+    super::d3d::shown_wait();
     let mut p = PRESENTER.lock().unwrap();
     while p.0.is_some() || p.1 {
         p = PRESENT_CV.wait(p).unwrap();
@@ -1765,6 +1783,8 @@ impl App {
         match &mut self.gl {
             Some(gl) => {
                 super::stats::picture();
+                // this one is newer than what another thread showed
+                *OTHER_SHOWN.lock().unwrap() = None;
                 gl.frame(px, w, h);
                 self.draw();
             }
@@ -1781,6 +1801,8 @@ impl App {
         if size.width == 0 || size.height == 0 {
             return;
         }
+        // (a picture on its way from a drawing thread is the newest)
+        super::d3d::shown_wait();
         if let Some(shown) = *OTHER_SHOWN.lock().unwrap() {
             gl.shown = shown;
         }

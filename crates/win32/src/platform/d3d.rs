@@ -13,6 +13,14 @@
 //! was drawn is written back to its pixels. A flip of a picture drawn here shows the colour
 //! texture (`show`). `--d3d-log 1` logs the device's calls.
 //!
+//! OpenGL is called on a thread of its own beside the game's (`draw_thread`, one for each thread
+//! that draws; `--draw-thread=0`: on the game's). The game's thread fills a `Work` with what is
+//! to be drawn (`Cmd`, the vertices already copied out of the game's memory) and goes on; it
+//! knows what it must of the other side (`Seen`), and waits for it (`now`) where pixels move
+//! between the game's memory and OpenGL: a texture not loaded yet, a target DirectDraw wrote, a
+//! Lock of the picture. So the drawing thread never looks at memory the game may be writing. A
+//! flip waits until the one before is done (`show`): at most one picture is on its way.
+//!
 //! Reading the picture back stalls until the GPU is done, so only a reader causes it: a fill of
 //! the whole target drops the picture (`discard`), and what DirectDraw writes into a target
 //! that is in step GL repeats (`repeat_fill`, `repeat_blit`) instead of loading all of it.
@@ -35,13 +43,14 @@
 //!
 //! Methods that are not needed yet say "unsupported".
 
+use super::draw_thread::Worker;
 use super::{Import, alloc, arg, com_new, ddraw, dxt, free, guest_call, log, mem, new_cstr};
 use glow::HasContext;
 use recomp::rt::Cpu;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, mpsc};
 
 const OK: u32 = 0;
 const E_NOINTERFACE: u32 = 0x8000_4002;
@@ -349,34 +358,38 @@ pub fn surface_gone(surface: u32) {
             t.1.remove(&obj);
         }
     }
-    let known = |r: &Render| {
-        r.textures.contains_key(&surface) || r.blits.keys().any(|k| k.0 == surface)
-    };
-    if !RENDER.with_borrow(|r| r.as_ref().is_some_and(known)) {
-        return;
+    if SIDE.with_borrow_mut(|s| s.forget(surface)) {
+        send(Cmd::Gone(surface));
     }
-    with_gl(|gl| {
-        RENDER.with_borrow_mut(|r| {
-            let Some(r) = r else { return };
-            r.flush_batch(gl);
-            let variants = r.textures.remove(&surface).unwrap_or_default();
-            let blits = r.blits.extract_if(|k, _| k.0 == surface).map(|(_, t)| t);
-            for t in variants.into_iter().map(|(_, t)| t).chain(blits) {
-                r.params.remove(&t.tex);
-                unsafe { gl.delete_texture(t.tex) };
-            }
-        })
-    });
 }
 
-/// This thread draws no more (`window::close_here`): what its `Render` made goes, while its
-/// context is still there. The contexts share textures, buffers and programs, so these do not
-/// go with it: a game that draws its loading screen on a thread of its own left a framebuffer
-/// (with anti-aliasing 100 MB) behind at every level.
+/// This thread draws no more (`window::close_here`): its drawing thread ends, or what its
+/// `Render` made goes, while its context is still there. The contexts share textures, buffers
+/// and programs, so these do not go with it: a game that draws its loading screen on a thread
+/// of its own left a framebuffer (with anti-aliasing 100 MB) behind at every level.
 pub fn thread_gone() {
+    if BESIDE.get() {
+        now(close_context);
+        BESIDE.set(false);
+        if let Some(w) = SIDE.take().worker {
+            w.close();
+        }
+        return;
+    }
+    SIDE.take();
     if let Some(r) = RENDER.take() {
         with_gl(|gl| r.delete(gl));
     }
+}
+
+/// The drawing thread gives its context back, without what was made with it.
+fn close_context() {
+    #[cfg(all(test, windows))]
+    if tests::gl::current().is_some() {
+        return thread_gone();
+    }
+    // (calls `thread_gone`)
+    super::window::close_here();
 }
 
 // ---- IDirect3DTexture2, IDirect3DMaterial3, IDirect3DLight ----------------------------------------
@@ -574,7 +587,7 @@ fn clear(vp: u32, rects: &[[i32; 4]], flags: u32, color: u32, z: f32) {
     d3d_log!("Clear {vp:#x} {rects:?} flags {flags:#x} colour {color:#010x} z {z}");
     VIEW.set(None);
     let target = device().state.target;
-    with_render(target, |r, gl| r.clear(gl, rect, rects, flags, color, z));
+    clear_target(target, rect, rects.to_vec(), flags, color, z);
 }
 
 static VIEWPORT3: &[Import] = &[
@@ -1074,6 +1087,7 @@ impl Fixed {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Transform {
     matrix: [f32; 16],
     z: (f32, f32),
@@ -1227,7 +1241,7 @@ fn dev7_clear(c: &mut Cpu) -> u32 {
     }
     d3d_log!("Clear {rects:?} flags {flags:#x} colour {color:#010x} z {z}");
     VIEW.set(None);
-    with_render(target, |r, gl| r.clear(gl, viewport, &rects, flags, color, z));
+    clear_target(target, viewport, rects, flags, color, z);
     OK
 }
 
@@ -1591,6 +1605,30 @@ impl std::ops::DerefMut for Told {
 }
 
 impl State {
+    /// The stages whose textures a draw may sample (`Render::pipe`).
+    fn stages(&self) -> impl Iterator<Item = usize> {
+        let op = |stage: usize| self.tss[stage][TSS_COLOROP];
+        let bump = matches!(op(1), TOP_BUMPENVMAP | TOP_BUMPENVMAPLUMINANCE) && op(2) != 1;
+        let second = op(0) != 1 && op(1) != 1;
+        [Some(0), second.then_some(1), (second && bump).then_some(2)].into_iter().flatten()
+    }
+
+    /// The texture coordinate sets of the two stages drawn: the second is stage 2 after a bump
+    /// mapping stage.
+    fn sets(&self) -> [usize; 2] {
+        let bump = matches!(self.tss[1][TSS_COLOROP], TOP_BUMPENVMAP | TOP_BUMPENVMAPLUMINANCE);
+        [0, if bump { 2 } else { 1 }].map(|s| (self.tss[s][TSS_TEXCOORDINDEX] & 0xffff) as usize)
+    }
+
+    /// How a stage's texture goes on beside it, as GL has it (across, down).
+    fn wrap(&self, stage: usize) -> [i32; 2] {
+        [TSS_ADDRESSU, TSS_ADDRESSV].map(|k| match self.tss[stage][k] {
+            2 => glow::MIRRORED_REPEAT,
+            3 | 4 => glow::CLAMP_TO_EDGE,
+            _ => glow::REPEAT,
+        } as i32)
+    }
+
     fn new(target: u32, has_zbuffer: bool) -> State {
         let mut rs = [0; 256];
         for (k, v) in [
@@ -1719,8 +1757,309 @@ impl State {
     }
 }
 
+// ---- the drawing thread -------------------------------------------------------------------------
+
 thread_local! {
+    /// what OpenGL is called with, on the thread that does it
     static RENDER: RefCell<Option<Render>> = const { RefCell::new(None) };
+    /// the game's thread: what it draws with
+    static SIDE: RefCell<Side> = RefCell::new(Side::default());
+    /// the game's thread: its `Side` has a worker
+    static BESIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What the game's thread has the other one do.
+enum Cmd {
+    /// `n` draws with the same state (their vertices: the next of the work's)
+    Draws { st: Told, mode: u32, smooth: bool, n: usize },
+    Clear { viewport: [u32; 4], rects: Vec<[i32; 4]>, flags: u32, color: u32, z: f32 },
+    /// `stamp`: the target's pixels were filled as well, and have this one now
+    Fill { info: Box<ddraw::Info>, r: [i32; 4], color: u32, stamp: Option<u32> },
+    /// what was drawn into the target is not needed any more
+    Discard,
+    Blit { src: u32, info: Box<ddraw::Info>, dr: [i32; 4], sr: [i32; 4], key: Option<(u32, u32)> },
+    /// draw what waits
+    Finish,
+    /// a surface was released
+    Gone(u32),
+    Show { stamp: u32, _underway: Option<Underway> },
+    /// something the game's thread waits for (`now`)
+    Call(Box<dyn FnOnce() + Send>),
+}
+
+/// A work this long is handed over: the drawing thread starts while the game goes on.
+const CMDS: usize = 128;
+const WORDS: usize = 64 << 10;
+
+/// Things to do in their order, with what their draws draw.
+#[derive(Default)]
+struct Work {
+    cmds: Vec<Cmd>,
+    prims: Vec<Prims>,
+    /// the draws' vertices as the game has them, and their indices into those
+    words: Vec<u32>,
+    seq: Vec<u32>,
+    /// (the drawing thread's) the vertices to draw, and where each draw's end
+    verts: Vec<Vertex>,
+    ends: Vec<usize>,
+}
+
+/// What one draw draws: primitives of `kind` (D3DPRIMITIVETYPE).
+struct Prims {
+    kind: u32,
+    /// the format of its vertices. None: they are `Vertex`s
+    fvf: Option<u32>,
+    /// where its vertices begin in `Work::words`, where its indices end in `Work::seq`
+    words: usize,
+    seq: usize,
+    /// for untransformed vertices
+    transform: Option<Transform>,
+}
+
+impl Work {
+    fn run(&mut self) {
+        let Work { cmds, prims, words, seq, verts, ends } = self;
+        let (mut rest, mut at) = (&prims[..], 0);
+        for cmd in cmds.drain(..) {
+            match cmd {
+                Cmd::Draws { st, mode, smooth, n } => {
+                    let mine;
+                    (mine, rest) = rest.split_at(n);
+                    verts.clear();
+                    ends.clear();
+                    for p in mine {
+                        p.vertices(&st, words, &seq[at..p.seq], verts);
+                        ends.push(verts.len());
+                        at = p.seq;
+                    }
+                    render(|r, gl| {
+                        r.smooth = smooth;
+                        r.draws(gl, &st, mode, verts, ends);
+                    });
+                }
+                Cmd::Clear { viewport, rects, flags, color, z } => {
+                    render(|r, gl| r.clear(gl, viewport, &rects, flags, color, z));
+                }
+                Cmd::Fill { info, r, color, stamp } => {
+                    render(|rd, gl| {
+                        rd.fill(gl, &info, r, color);
+                        rd.stamp = stamp.unwrap_or(rd.stamp);
+                    });
+                }
+                Cmd::Discard => {
+                    render(|r, gl| {
+                        r.flush_batch(gl);
+                        r.ahead = false;
+                        r.part = None;
+                        r.locked = None;
+                    });
+                }
+                Cmd::Blit { src, info, dr, sr, key } => {
+                    render(|r, gl| r.blit(gl, src, &info, dr, sr, key));
+                }
+                Cmd::Finish => {
+                    render(|r, gl| r.flush_batch(gl));
+                }
+                Cmd::Gone(surface) => {
+                    render(|r, gl| r.forget(gl, surface));
+                }
+                Cmd::Show { stamp, _underway } => show_drawn(stamp),
+                Cmd::Call(f) => f(),
+            }
+        }
+        prims.clear();
+        words.clear();
+        seq.clear();
+    }
+
+    /// Take a draw of `seq` (indices into `n` vertices laid out as `layout`, in the game's
+    /// memory).
+    fn take(&mut self, kind: u32, layout: &Layout, n: u32, seq: &[u32], transform: Option<Transform>, sets: [usize; 2]) {
+        let words = self.words.len();
+        let seq = seq.iter().map(|&i| i.min(n - 1));
+        if layout.fvf.is_some() {
+            // the vertices from the first used to the last, as they are
+            let (lo, hi) = seq.clone().fold((u32::MAX, 0), |(lo, hi), i| (lo.min(i), hi.max(i)));
+            if lo <= hi {
+                let bytes = (hi - lo + 1) as usize * layout.stride as usize;
+                let from = mem().slice(layout.pos.0 + lo * layout.stride, bytes);
+                let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                self.words.extend(from.chunks_exact(4).map(word));
+                self.seq.extend(seq.map(|i| i - lo));
+            }
+        } else {
+            for (k, i) in seq.enumerate() {
+                self.words.extend(layout.vertex(|a| mem().rd32(a), i, sets).words());
+                self.seq.push(k as u32);
+            }
+        }
+        self.prims.push(Prims { kind, fvf: layout.fvf, words, seq: self.seq.len(), transform });
+    }
+}
+
+/// Where a blit's source comes from: the surface, its colour key, whether a finer picture may
+/// stand for it (`Render::blits`).
+type Source = (u32, Option<(u32, u32)>, bool);
+
+/// The game's thread's side of the drawing.
+#[derive(Default)]
+struct Side {
+    /// None: the thread draws itself
+    worker: Option<Worker<Work>>,
+    /// what was not handed over yet
+    work: Work,
+    /// what the draws at the work's end were made with, while another may join them
+    open: Option<BatchOf>,
+    /// there was something to draw since `finish`
+    waiting: bool,
+    /// None: nothing was drawn yet
+    seen: Option<Seen>,
+    /// the stamps of the pixels loaded, by surface: smoothed for each way of repeating
+    /// (`load_textures`), and as they are
+    textures: HashMap<u32, [u32; 5]>,
+    sources: HashMap<Source, u32>,
+}
+
+impl Side {
+    /// Whether a draw made with `of` joins the draws before (then `Work::take` it).
+    fn join(&mut self, of: BatchOf) -> bool {
+        if self.open != Some(of) || self.work.words.len() >= WORDS {
+            return false;
+        }
+        let Some(Cmd::Draws { n, .. }) = self.work.cmds.last_mut() else {
+            return false;
+        };
+        *n += 1;
+        true
+    }
+
+    /// Something is drawn into the target.
+    fn drawn(&mut self) {
+        self.waiting = true;
+        if let Some(s) = &mut self.seen {
+            s.ahead = true;
+        }
+    }
+
+    /// A surface is gone: whether anything of it may be loaded.
+    fn forget(&mut self, surface: u32) -> bool {
+        let sources = self.sources.len();
+        self.sources.retain(|k, _| k.0 != surface);
+        self.textures.remove(&surface).is_some() || self.sources.len() < sources
+    }
+}
+
+/// What the game's thread knows of its `Render`: as that will be when all before is done.
+#[derive(Clone, Copy)]
+struct Seen {
+    target: u32,
+    size: (u32, u32),
+    phys: (u32, u32),
+    wide: f64,
+    samples: u32,
+    ms_max: u32,
+    stamp: u32,
+    ahead: bool,
+    shown: bool,
+    open: bool,
+}
+
+impl Seen {
+    /// This thread's `Render`.
+    fn here() -> Option<Seen> {
+        RENDER.with_borrow(|r| {
+            r.as_ref().map(|r| Seen {
+                target: r.target,
+                size: r.size,
+                phys: r.phys,
+                wide: r.wide,
+                samples: r.samples,
+                ms_max: r.ms_max,
+                stamp: r.stamp,
+                ahead: r.ahead,
+                shown: r.shown,
+                open: r.open(),
+            })
+        })
+    }
+
+    /// `Render::bind` would change nothing.
+    fn in_step(&self, target: u32, info: &ddraw::Info, (_, phys, samples): (f64, (u32, u32), u32)) -> bool {
+        let resize = (phys != self.phys || samples != self.samples) && (self.shown || !self.ahead);
+        target == self.target && self.size == (info.w, info.h) && self.stamp == info.stamp && !resize
+    }
+}
+
+/// Run `f` with this thread's `Render`. None: there is none yet.
+fn render<R>(f: impl FnOnce(&mut Render, &glow::Context) -> R) -> Option<R> {
+    with_gl(|gl| RENDER.with_borrow_mut(|r| r.as_mut().map(|r| f(r, gl)))).flatten()
+}
+
+/// Something to do after all before it.
+fn send(cmd: Cmd) {
+    let full = SIDE.with_borrow_mut(|s| {
+        s.open = None;
+        s.waiting &= !matches!(cmd, Cmd::Finish);
+        s.work.cmds.push(cmd);
+        s.work.cmds.len() >= CMDS || s.work.words.len() >= WORDS
+    });
+    if full {
+        hand_over();
+    }
+}
+
+/// The drawing thread gets what was sent (without one: it is done here).
+fn hand_over() {
+    let own = SIDE.with_borrow_mut(|s| {
+        s.open = None;
+        if s.work.cmds.is_empty() {
+            return None;
+        }
+        let work = std::mem::take(&mut s.work);
+        let Some(w) = &s.worker else { return Some(work) };
+        s.work = w.hand(work).unwrap_or_default();
+        None
+    });
+    if let Some(mut work) = own {
+        work.run();
+        SIDE.with_borrow_mut(|s| s.work = work);
+    }
+}
+
+/// Do all that was sent, then `f` on the thread that draws, and wait for it. For what moves
+/// pixels between the game's memory and OpenGL. `f` must not use this file's calls for the
+/// game's thread (they ask `SIDE`).
+fn now<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    hand_over();
+    let (r, seen) = if BESIDE.get() {
+        let mut out = None;
+        let (to, call) = (&mut out, CALL.get());
+        let job = move || {
+            CALL.set(call);
+            *to = Some((f(), Seen::here()));
+            #[cfg(all(test, windows))]
+            tests::gl::hand_moved();
+        };
+        let job: Box<dyn FnOnce() + Send + '_> = Box::new(job);
+        // SAFETY: only the lifetime changes. The job is over, and gone, when `wait` returns;
+        // when that panics the drawing thread has ended and calls no job any more.
+        let job: Box<dyn FnOnce() + Send + 'static> = unsafe { std::mem::transmute(job) };
+        SIDE.with_borrow_mut(|s| {
+            s.work.cmds.push(Cmd::Call(job));
+            let work = std::mem::take(&mut s.work);
+            let w = s.worker.as_ref().expect("BESIDE: there is a worker");
+            s.work = w.hand(work).unwrap_or_default();
+            w.wait();
+        });
+        #[cfg(all(test, windows))]
+        tests::gl::take_moved();
+        out.expect("the job was done")
+    } else {
+        let r = f();
+        (r, Seen::here())
+    };
+    SIDE.with_borrow_mut(|s| s.seen = seen);
+    r
 }
 
 // ---- vertices -----------------------------------------------------------------------------------
@@ -1735,6 +2074,8 @@ struct Layout {
     /// pre-transformed (XYZRHW)
     rhw: bool,
     stride: u32,
+    /// its format (`Layout::fvf`). None: its parts are apart (`Layout::strided`)
+    fvf: Option<u32>,
 }
 
 impl Layout {
@@ -1777,6 +2118,7 @@ impl Layout {
             tex: tex.map(at),
             rhw,
             stride,
+            fvf: Some(fvf),
         }
     }
 
@@ -1797,12 +2139,13 @@ impl Layout {
             tex,
             rhw: fvf & 0xe == 4,
             stride: 0,
+            fvf: None,
         }
     }
 
-    fn vertex(&self, i: u32, sets: [usize; 2]) -> Vertex {
-        let m = mem();
-        let f = |a: u32| f32::from_bits(m.rd32(a));
+    /// Vertex `i`, read with `word`, with the texture coordinates `sets`.
+    fn vertex(&self, word: impl Fn(u32) -> u32, i: u32, sets: [usize; 2]) -> Vertex {
+        let f = |a: u32| f32::from_bits(word(a));
         let at = |(base, stride): (u32, u32)| base + i * stride;
         let p = at(self.pos);
         let uv = |set: usize| {
@@ -1815,8 +2158,8 @@ impl Layout {
         Vertex {
             pos: [f(p), f(p + 4), f(p + 8), f(p + 12)],
             uv: [uv(sets[0]), uv(sets[1])],
-            diffuse: self.diffuse.map_or(0xffff_ffff, |d| m.rd32(at(d))),
-            specular: self.specular.map_or(0xff00_0000, |s| m.rd32(at(s))),
+            diffuse: self.diffuse.map_or(0xffff_ffff, |d| word(at(d))),
+            specular: self.specular.map_or(0xff00_0000, |s| word(at(s))),
         }
     }
 }
@@ -1832,92 +2175,163 @@ struct Vertex {
     specular: u32,
 }
 
+impl Vertex {
+    /// As the words of a format of its own (`Prims::fvf` None).
+    fn words(&self) -> [u32; 10] {
+        let [[u0, v0], [u1, v1]] = self.uv;
+        let [x, y, z, w] = self.pos;
+        let f = [x, y, z, w, u0, v0, u1, v1].map(f32::to_bits);
+        std::array::from_fn(|k| match k {
+            8 => self.diffuse,
+            9 => self.specular,
+            _ => f[k],
+        })
+    }
+
+    fn of_words(w: &[u32]) -> Vertex {
+        let f = |k: usize| f32::from_bits(w[k]);
+        Vertex {
+            pos: [f(0), f(1), f(2), f(3)],
+            uv: [[f(4), f(5)], [f(6), f(7)]],
+            diffuse: w[8],
+            specular: w[9],
+        }
+    }
+}
+
 /// Draw `seq` (indices into `n` vertices laid out as `layout`) as primitives of `kind`
-/// (D3DPRIMITIVETYPE). Strips and fans become lists, so that flat shading takes the colour of
-/// each triangle's first vertex, as Direct3D does.
+/// (D3DPRIMITIVETYPE): they are copied out of the game's memory, the rest is the drawing
+/// thread's (`Prims::vertices`).
 fn draw(kind: u32, layout: &Layout, n: u32, seq: &[u32]) {
-    let len = seq.len();
-    // the buffers are kept from draw to draw (hundreds of thousands a second)
-    let (mut order, mut vs) = DRAW_BUFS.take();
-    order.clear();
-    vs.clear();
-    match kind {
-        4 => order.extend_from_slice(&seq[..len - len % 3]),
-        5 => order.extend(
-            (0..len.saturating_sub(2))
-                .flat_map(|i| {
-                    if i % 2 == 0 {
-                        [i, i + 1, i + 2]
-                    } else {
-                        [i, i + 2, i + 1]
-                    }
-                })
-                .map(|i| seq[i]),
-        ),
-        6 => order.extend(
-            (1..len.saturating_sub(1))
-                .flat_map(|i| [0, i, i + 1])
-                .map(|i| seq[i]),
-        ),
-        2 => order.extend_from_slice(&seq[..len - len % 2]),
-        3 => order.extend(
-            (0..len.saturating_sub(1))
-                .flat_map(|i| [i, i + 1])
-                .map(|i| seq[i]),
-        ),
-        1 => order.extend_from_slice(seq),
-        _ => {
-            log!("warn: Direct3D: primitive type {kind} is not supported");
-            DRAW_BUFS.set((order, vs));
-            return;
-        }
-    }
-    let (st, transform) = {
-        let dev = device();
-        (dev.state.clone(), (!layout.rhw).then(|| dev.fixed.transform()))
-    };
-    // The second set is the second stage drawn's: stage 2 after a bump mapping stage.
-    let second = if matches!(
-        st.tss[1][TSS_COLOROP],
-        TOP_BUMPENVMAP | TOP_BUMPENVMAPLUMINANCE
-    ) {
-        2
-    } else {
-        1
-    };
-    let sets = [0, second].map(|s| (st.tss[s][TSS_TEXCOORDINDEX] & 0xffff) as usize);
-    vs.extend(
-        order
-            .iter()
-            .map(|&i| layout.vertex(i.min(n.saturating_sub(1)), sets)),
-    );
-    if let Some(transform) = transform {
-        if st.rs[RS_LIGHTING] != 0 {
-            static SAID: OnceLock<()> = OnceLock::new();
-            if SAID.set(()).is_ok() {
-                log!("warn: Direct3D: lights are not computed yet (vertices keep their colour)");
-            }
-        }
-        transform.place(st.viewport, &mut vs);
-    } else {
-        static SHIFT: OnceLock<f32> = OnceLock::new();
-        // (no game in the tests)
-        let shift = *SHIFT.get_or_init(|| {
-            if cfg!(test) { 0.0 } else { crate::game::game().d3d_pixel_shift() }
-        });
-        if shift != 0.0 {
-            for v in vs.iter_mut() {
-                v.pos[0] -= shift;
-                v.pos[1] -= shift;
-            }
-        }
-    }
-    let (mode, per) = match kind {
+    let (mode, least) = match kind {
         1 => (glow::POINTS, 1),
         2 | 3 => (glow::LINES, 2),
-        _ => (glow::TRIANGLES, 3),
+        4..=6 => (glow::TRIANGLES, 3),
+        _ => {
+            log!("warn: Direct3D: primitive type {kind} is not supported");
+            return;
+        }
     };
-    if trace() {
+    if seq.len() < least || n == 0 {
+        return;
+    }
+    let (version, sets, transform, lit) = {
+        let dev = device();
+        let st = &dev.state;
+        let lit = !layout.rhw && st.rs[RS_LIGHTING] != 0;
+        (st.version, st.sets(), (!layout.rhw).then(|| dev.fixed.transform()), lit)
+    };
+    if lit {
+        static SAID: OnceLock<()> = OnceLock::new();
+        if SAID.set(()).is_ok() {
+            log!("warn: Direct3D: lights are not computed yet (vertices keep their colour)");
+        }
+    }
+    let of = BatchOf { version, mode, stamp: ddraw::last_stamp() };
+    // (`VIEW`: no new scene since, which may have another size)
+    let scene = VIEW.get().is_some();
+    let joined = SIDE.with_borrow_mut(|s| {
+        let joined = scene && s.join(of);
+        if joined {
+            s.work.take(kind, layout, n, seq, transform, sets);
+        }
+        joined
+    });
+    if joined {
+        return;
+    }
+    let st = device().state.clone();
+    if !bound(st.target) {
+        return;
+    }
+    let smooth = smooth_dxt1();
+    load_textures(&st, smooth);
+    SIDE.with_borrow_mut(|s| {
+        s.work.take(kind, layout, n, seq, transform, sets);
+        s.drawn();
+    });
+    send(Cmd::Draws { st, mode, smooth, n: 1 });
+    SIDE.with_borrow_mut(|s| s.open = (!s.work.cmds.is_empty()).then_some(of));
+}
+
+impl Prims {
+    /// The vertices to draw, added to `vs`: lists of points, lines or triangles. Strips and fans
+    /// become lists, so that flat shading takes the colour of each triangle's first vertex, as
+    /// Direct3D does.
+    fn vertices(&self, st: &State, words: &[u32], seq: &[u32], vs: &mut Vec<Vertex>) {
+        let from = vs.len();
+        let words = &words[self.words..];
+        match self.fvf {
+            Some(fvf) => {
+                let (layout, sets) = (Layout::fvf(fvf, 0), st.sets());
+                let word = |at: u32| words[at as usize / 4];
+                self.list(seq, vs, |i| layout.vertex(word, i, sets));
+            }
+            None => self.list(seq, vs, |i| Vertex::of_words(&words[10 * i as usize..][..10])),
+        }
+        let vs = &mut vs[from..];
+        if let Some(transform) = &self.transform {
+            transform.place(st.viewport, vs);
+        } else {
+            static SHIFT: OnceLock<f32> = OnceLock::new();
+            // (no game in the tests)
+            let shift = *SHIFT.get_or_init(|| {
+                if cfg!(test) { 0.0 } else { crate::game::game().d3d_pixel_shift() }
+            });
+            if shift != 0.0 {
+                for v in vs.iter_mut() {
+                    v.pos[0] -= shift;
+                    v.pos[1] -= shift;
+                }
+            }
+        }
+        if trace() {
+            self.log(st, vs);
+        }
+        // flat shading: each primitive takes its first vertex's colours
+        if st.rs[RS_SHADEMODE] == 1 {
+            let per = match self.kind {
+                1 => 1,
+                2 | 3 => 2,
+                _ => 3,
+            };
+            for p in vs.chunks_mut(per) {
+                let (d, s) = (p[0].diffuse, p[0].specular);
+                for v in p {
+                    v.diffuse = d;
+                    v.specular = s;
+                }
+            }
+        }
+    }
+
+    /// The vertices of the primitives one after the other, each made by `vertex`.
+    fn list(&self, seq: &[u32], vs: &mut Vec<Vertex>, vertex: impl Fn(u32) -> Vertex) {
+        let len = seq.len();
+        match self.kind {
+            1 => vs.extend(seq.iter().map(|&i| vertex(i))),
+            2 => vs.extend(seq[..len - len % 2].iter().map(|&i| vertex(i))),
+            3 => {
+                for p in seq.windows(2) {
+                    vs.extend([vertex(p[0]), vertex(p[1])]);
+                }
+            }
+            4 => vs.extend(seq[..len - len % 3].iter().map(|&i| vertex(i))),
+            5 => {
+                for (k, p) in seq.windows(3).enumerate() {
+                    let odd = k % 2;
+                    vs.extend([vertex(p[0]), vertex(p[1 + odd]), vertex(p[2 - odd])]);
+                }
+            }
+            _ => {
+                for p in seq[1..].windows(2) {
+                    vs.extend([vertex(seq[0]), vertex(p[0]), vertex(p[1])]);
+                }
+            }
+        }
+    }
+
+    fn log(&self, st: &State, vs: &[Vertex]) {
         let st = (
             st.tex[0],
             st.tex[1],
@@ -1928,56 +2342,11 @@ fn draw(kind: u32, layout: &Layout, n: u32, seq: &[u32]) {
             st.rs[RS_SRCBLEND],
             st.rs[RS_DESTBLEND],
         );
-        log!(
-            "draw {kind}: {} vertices, textures/ops/blend {st:x?}",
-            vs.len()
-        );
+        log!("draw {}: {} vertices, textures/ops/blend {st:x?}", self.kind, vs.len());
         for v in vs.iter().take(3) {
-            log!(
-                "  {:?} {:?} {:08x} {:08x}",
-                v.pos,
-                v.uv,
-                v.diffuse,
-                v.specular
-            );
+            log!("  {:?} {:?} {:08x} {:08x}", v.pos, v.uv, v.diffuse, v.specular);
         }
     }
-    draw_vertices(&st, mode, per, &mut vs);
-    DRAW_BUFS.set((order, vs));
-}
-
-/// Hand vertices to the batch: flat shading (each primitive of `per` vertices takes its first
-/// vertex's colours), full-screen widening, then the draw.
-fn draw_vertices(st: &Told, mode: u32, per: usize, vs: &mut [Vertex]) {
-    if st.rs[RS_SHADEMODE] == 1 {
-        for p in vs.chunks_mut(per) {
-            let (d, s) = (p[0].diffuse, p[0].specular);
-            for v in p {
-                v.diffuse = d;
-                v.specular = s;
-            }
-        }
-    }
-    if vs.is_empty() {
-        return;
-    }
-    let of = BatchOf { version: st.version, mode, stamp: ddraw::last_stamp() };
-    // (`VIEW`: no new scene since, which may have another size)
-    let joined = VIEW.get().is_some()
-        && RENDER.with_borrow_mut(|r| r.as_mut().is_some_and(|r| r.join(of, vs)));
-    if joined {
-        return;
-    }
-    with_render(st.target, |r, gl| {
-        r.full_screen(vs);
-        r.draw(gl, st, mode, vs);
-        r.batch_of = Some(of);
-    });
-}
-
-thread_local! {
-    static DRAW_BUFS: std::cell::Cell<(Vec<u32>, Vec<Vertex>)> =
-        const { std::cell::Cell::new((Vec::new(), Vec::new())) };
 }
 
 // ---- OpenGL -------------------------------------------------------------------------------------
@@ -2507,6 +2876,8 @@ struct Render {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     textures: HashMap<u32, Vec<(Upload, Tex)>>,
+    /// the setting `smooth_dxt1` as the draw was made
+    smooth: bool,
     /// smooths DXT1 textures beside the game (made with the first one)
     smoother: Option<Smoother>,
     /// sources of DirectDraw blits drawn by GL (`blit`), by surface, colour key and whether
@@ -2518,8 +2889,6 @@ struct Render {
     params: HashMap<glow::Texture, [i32; 5]>,
     /// draws not sent to GL yet: consecutive ones with the same state are drawn as one
     batch: Option<(Pipe, Vec<Vertex>)>,
-    /// what the last draw in `batch` was drawn with (`join`)
-    batch_of: Option<BatchOf>,
     /// the last batch's buffer, for the next (no allocation at each batch)
     spare: Vec<Vertex>,
     /// the pixels on their way between the target and GL (megabytes: kept, not allocated anew)
@@ -2540,7 +2909,7 @@ struct Render {
 
 /// What a draw's state comes from: the device's (`Told::version`), the kind of primitives, and
 /// the pixels of all surfaces (`ddraw::last_stamp`: the textures' and the target's).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 struct BatchOf {
     version: u64,
     mode: u32,
@@ -2594,12 +2963,54 @@ fn with_gl<R>(f: impl FnOnce(&glow::Context) -> R) -> Option<R> {
     super::window::with_gl(f)
 }
 
+/// Whether there is OpenGL to draw with. The first time the drawing thread is made, its context
+/// by the window's thread: call it before taking a lock that one may want.
 fn gl_here() -> bool {
-    #[cfg(all(test, windows))]
-    if tests::gl::current().is_some() {
+    if BESIDE.get() {
         return true;
     }
-    super::window::gl_here()
+    #[cfg(all(test, windows))]
+    if tests::gl::current().is_some() {
+        if tests::gl::OWN_THREAD.get() {
+            draw_beside(|| assert!(tests::gl::make()));
+        }
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let asked = recomp::config::env("DRAW_THREAD").is_none_or(|v| v != "0");
+        asked && super::window::present_thread()
+    });
+    if !on {
+        return super::window::gl_here();
+    }
+    let Some(context) = super::window::take_context() else {
+        return false;
+    };
+    draw_beside(move || super::window::use_context(context));
+    true
+}
+
+/// This thread draws on a thread of its own from now on, which first gets its `context`.
+fn draw_beside(context: impl FnOnce() + Send + 'static) {
+    let mut context = Some(context);
+    let worker = Worker::new("draw", move |w: &mut Work| {
+        if let Some(f) = context.take() {
+            f();
+        }
+        let start = super::picture_log::on().then(std::time::Instant::now);
+        w.run();
+        if let Some(t) = start {
+            super::picture_log::drawing(t.elapsed());
+        }
+    });
+    SIDE.with_borrow_mut(|s| s.worker = Some(worker));
+    BESIDE.set(true);
+}
+
+/// Whether this thread's drawing has its thread already.
+pub fn draws_beside() -> bool {
+    BESIDE.get()
 }
 
 /// The settings' "Anti-aliasing", samples a pixel.
@@ -2610,25 +3021,74 @@ fn msaa() -> u32 {
     super::glide::msaa_now()
 }
 
-/// Run `f` with the GL side, its framebuffer bound and loaded with the render target's pixels.
-/// Nothing without a window or a render target.
-fn with_render<R>(target: u32, f: impl FnOnce(&mut Render, &glow::Context) -> R) -> Option<R> {
-    let info = ddraw::info(target)?;
+/// The render target is ready to be drawn into: the framebuffer has its size and holds its
+/// pixels. False without a window or a render target.
+fn bound(target: u32) -> bool {
+    let Some(info) = ddraw::info(target) else {
+        return false;
+    };
     if !gl_here() {
-        return None;
+        return false;
     }
     let (win, wide) = VIEW.get().unwrap_or_else(|| {
         let v = (super::display::render_size(), wide_on());
         VIEW.set(Some(v));
         v
     });
-    with_gl(|gl| {
-        RENDER.with_borrow_mut(|r| {
-            let r = r.get_or_insert_with(|| Render::new(gl));
-            r.bind(gl, target, &info, win, wide);
-            f(r, gl)
+    let msaa = msaa();
+    let in_step = SIDE.with_borrow_mut(|s| {
+        let seen = s.seen.as_mut();
+        seen.is_some_and(|s| {
+            let same = s.in_step(target, &info, Render::shape(&info, win, wide, msaa.min(s.ms_max)));
+            s.shown &= !same;
+            same
         })
-    })
+    });
+    if !in_step {
+        now(|| {
+            with_gl(|gl| {
+                RENDER.with_borrow_mut(|r| {
+                    r.get_or_insert_with(|| Render::new(gl)).bind(gl, target, &info, win, wide, msaa)
+                })
+            });
+        });
+    }
+    true
+}
+
+fn clear_target(target: u32, viewport: [u32; 4], rects: Vec<[i32; 4]>, flags: u32, color: u32, z: f32) {
+    if !bound(target) {
+        return;
+    }
+    if flags & 1 != 0 {
+        SIDE.with_borrow_mut(Side::drawn);
+    }
+    send(Cmd::Clear { viewport, rects, flags, color, z });
+}
+
+/// The textures a draw with `st` samples, loaded where their pixels are not in OpenGL yet.
+fn load_textures(st: &Told, smooth: bool) {
+    for stage in st.stages() {
+        let surface = st.tex[stage];
+        if surface == 0 {
+            continue;
+        }
+        let Some(stamp) = ddraw::stamp(surface) else {
+            continue;
+        };
+        let repeat = st.wrap(stage).map(|v| v == glow::REPEAT as i32);
+        let kind = if smooth { repeat[0] as usize | (repeat[1] as usize) << 1 } else { 4 };
+        if SIDE.with_borrow(|s| s.textures.get(&surface).is_some_and(|t| t[kind] == stamp)) {
+            continue;
+        }
+        now(|| render(|r, gl| r.load(gl, surface, smooth.then_some(repeat))));
+        SIDE.with_borrow_mut(|s| s.textures.entry(surface).or_default()[kind] = stamp);
+    }
+}
+
+/// `Game::d3d_smooth_dxt1` (no game in the tests).
+fn smooth_dxt1() -> bool {
+    !cfg!(test) && crate::game::game().d3d_smooth_dxt1()
 }
 
 /// Widescreen (the settings menu): the 3D reaches beside the game's 640 columns while the game
@@ -2645,7 +3105,7 @@ pub fn wide_view() {
 
 /// How much wider than 4:3 the picture is now (1: not wide), for the game's visibility.
 pub fn wide() -> f64 {
-    RENDER.with_borrow(|r| r.as_ref().map_or(1.0, |r| r.wide))
+    SIDE.with_borrow(|s| s.seen.map_or(1.0, |r| r.wide))
 }
 
 fn wide_on() -> bool {
@@ -2661,30 +3121,22 @@ pub fn flush(surface: u32) {
     if !ahead(surface) {
         return;
     }
-    if let Some(info) = ddraw::info(surface) {
-        let done = with_gl(|gl| {
-            RENDER.with_borrow_mut(|r| {
-                r.as_mut().map(|r| {
-                    // a part locked and perhaps written already is newer than the picture
-                    r.put_part(gl, &info);
-                    r.put_changed(gl, &info);
-                    if !r.read {
-                        r.write_back(gl, &info, [0, 0, info.w as i32, info.h as i32]);
-                    }
-                    r.ahead = false;
-                })
-            })
-        });
-        if done.flatten().is_some() {
+    let Some(info) = ddraw::info(surface) else {
+        return;
+    };
+    now(|| {
+        render(|r, gl| {
+            // a part locked and perhaps written already is newer than the picture
+            r.put_part(gl, &info);
+            r.put_changed(gl, &info);
+            if !r.read {
+                r.write_back(gl, &info, [0, 0, info.w as i32, info.h as i32]);
+            }
+            r.ahead = false;
             // the pixels changed: their new stamp is what the colour texture holds
-            let stamp = ddraw::mark_written(surface);
-            RENDER.with_borrow_mut(|r| {
-                if let Some(r) = r {
-                    r.stamp = stamp;
-                }
-            });
-        }
-    }
+            r.stamp = ddraw::mark_written(surface);
+        });
+    });
 }
 
 /// All of `surface` is about to be overwritten: what was drawn into it is not needed any more
@@ -2693,16 +3145,13 @@ pub fn discard(surface: u32) {
     if !ahead(surface) {
         return;
     }
-    with_gl(|gl| {
-        RENDER.with_borrow_mut(|r| {
-            if let Some(r) = r {
-                r.flush_batch(gl);
-                r.ahead = false;
-                r.part = None;
-                r.locked = None;
-            }
-        })
+    SIDE.with_borrow_mut(|s| {
+        if let Some(s) = &mut s.seen {
+            s.ahead = false;
+            s.open = false;
+        }
     });
+    send(Cmd::Discard);
 }
 
 /// A DirectDraw fill of a part `r` (inside the surface) of a picture not written back, by GL.
@@ -2715,18 +3164,11 @@ pub fn fill(surface: u32, r: [i32; 4], color: u32) -> bool {
     let Some(info) = ddraw::info(surface) else {
         return false;
     };
-    with_gl(|gl| {
-        RENDER.with_borrow_mut(|rd| {
-            rd.as_mut().is_some_and(|rd| {
-                let can = rd.exact(&info) || !rd.one_to_one();
-                if can {
-                    rd.fill(gl, &info, r, color);
-                }
-                can
-            })
-        })
-    })
-    .unwrap_or(false)
+    let can = SIDE.with_borrow(|s| s.seen.is_some_and(|s| exact(s.phys, s.size, &info) || s.phys != s.size));
+    if can {
+        send(Cmd::Fill { info: Box::new(info), r, color, stamp: None });
+    }
+    can
 }
 
 /// Fill `r` (the game's pixels, inside the target) of the picture being drawn with a pixel's
@@ -2734,69 +3176,55 @@ pub fn fill(surface: u32, r: [i32; 4], color: u32) -> bool {
 /// reach the sides, or instead of a function of the game that locks the picture to fill a part.
 /// False when there is no drawn picture on the GPU, or its pixels have to be written for it.
 pub fn fill_drawn(r: [i32; 4], color: u32) -> bool {
-    let target = RENDER.with_borrow(|rd| rd.as_ref().map_or(0, |rd| rd.target));
+    let target = SIDE.with_borrow(|s| s.seen.map_or(0, |s| s.target));
     fill(target, r, color)
 }
 
-/// DirectDraw changed the pixels of `surface` (their stamps before and after): when the
-/// framebuffer held those before, `f` does the same there and it need not load them again.
-/// `f` says whether it could. `whole`: nothing is left of what was there before.
-fn repeat(
-    surface: u32,
-    (before, after): (u32, u32),
-    whole: bool,
-    f: impl FnOnce(&mut Render, &glow::Context, &ddraw::Info) -> bool,
-) {
-    let in_step = RENDER.with_borrow(|r| {
-        r.as_ref()
-            .is_some_and(|r| r.target == surface && !r.ahead && (whole || r.stamp == before))
-    });
-    if !in_step {
-        return;
+/// DirectDraw changed the pixels of `surface`, whose stamp was `before`: its description when the
+/// framebuffer held those, so that it can be given the same change and need not load them again.
+/// `whole`: nothing is left of what was there before.
+fn in_step(surface: u32, before: u32, whole: bool) -> Option<(Seen, ddraw::Info)> {
+    let seen = SIDE.with_borrow(|s| s.seen)?;
+    if seen.target != surface || seen.ahead || !(whole || seen.stamp == before) {
+        return None;
     }
-    let Some(info) = ddraw::info(surface) else {
-        return;
-    };
-    with_gl(|gl| {
-        RENDER.with_borrow_mut(|r| {
-            if let Some(r) = r
-                && r.size == (info.w, info.h)
-                && f(r, gl, &info)
-            {
-                r.stamp = after;
-            }
-        })
-    });
+    let info = ddraw::info(surface)?;
+    (seen.size == (info.w, info.h)).then_some((seen, info))
 }
 
 /// DirectDraw filled `r` (inside the surface; `whole`: all of it).
-pub fn repeat_fill(surface: u32, stamps: (u32, u32), r: [i32; 4], whole: bool, color: u32) {
-    repeat(surface, stamps, whole, |rd, gl, info| {
-        let can = info.bpp != 8 && (whole || rd.one_to_one());
-        if can {
-            rd.fill(gl, info, r, color);
-        }
-        can
-    });
+pub fn repeat_fill(surface: u32, (before, after): (u32, u32), r: [i32; 4], whole: bool, color: u32) {
+    let Some((seen, info)) = in_step(surface, before, whole) else {
+        return;
+    };
+    if info.bpp != 8 && (whole || seen.phys == seen.size) {
+        SIDE.with_borrow_mut(|s| s.seen = Some(Seen { stamp: after, ..seen }));
+        send(Cmd::Fill { info: Box::new(info), r, color, stamp: Some(after) });
+    }
 }
 
 /// DirectDraw copied `src`'s rectangle `sr` to `dr`, between surfaces of the same colour masks.
 pub fn repeat_blit(
     surface: u32,
-    stamps: (u32, u32),
+    (before, after): (u32, u32),
     src: u32,
     dr: [i32; 4],
     sr: [i32; 4],
     key: Option<(u32, u32)>,
 ) {
     let Some(from) = ddraw::info(src) else { return };
-    repeat(surface, stamps, false, |r, gl, _| {
-        let can = r.one_to_one() && matches!(from.bpp, 16 | 32);
-        if can {
-            r.copy_exact(gl, src, &from, dr, sr, key);
-        }
-        can
-    });
+    let Some((seen, _)) = in_step(surface, before, false) else {
+        return;
+    };
+    if seen.phys == seen.size && matches!(from.bpp, 16 | 32) {
+        SIDE.with_borrow_mut(|s| s.sources.insert((src, key, false), from.stamp));
+        now(|| {
+            render(|r, gl| {
+                r.copy_exact(gl, src, &from, dr, sr, key);
+                r.stamp = after;
+            })
+        });
+    }
 }
 
 /// Lock of the rectangle `r` of a picture not written back: only that part is written to the
@@ -2815,17 +3243,15 @@ pub fn lock_part(surface: u32, r: [i32; 4]) -> bool {
     if !ok || (r[2] - r[0]) * (r[3] - r[1]) > w * h / 4 {
         return false;
     }
-    with_gl(|gl| {
-        RENDER.with_borrow_mut(|rd| {
-            rd.as_mut().is_some_and(|rd| {
-                let can = !rd.parted && rd.exact(&info);
-                if can {
-                    rd.write_back(gl, &info, r);
-                    rd.part = Some(r);
-                    rd.parted = true;
-                }
-                can
-            })
+    now(|| {
+        render(|rd, gl| {
+            let can = !rd.parted && rd.exact(&info);
+            if can {
+                rd.write_back(gl, &info, r);
+                rd.part = Some(r);
+                rd.parted = true;
+            }
+            can
         })
     })
     .unwrap_or(false)
@@ -2841,22 +3267,20 @@ pub fn lock_picture(surface: u32) -> bool {
     let Some(info) = ddraw::info(surface).filter(|i| matches!(i.bpp, 16 | 32)) else {
         return false;
     };
-    with_gl(|gl| {
-        RENDER.with_borrow_mut(|rd| {
-            rd.as_mut().is_some_and(|rd| {
-                if rd.one_to_one() {
-                    return false;
-                }
-                // a Lock within another
-                rd.put_changed(gl, &info);
-                if !rd.read {
-                    rd.write_back(gl, &info, [0, 0, info.w as i32, info.h as i32]);
-                    rd.read = true;
-                }
-                let bytes = (info.h * info.pitch) as usize;
-                rd.locked = Some(mem().slice(info.pixels, bytes).to_vec());
-                true
-            })
+    now(|| {
+        render(|rd, gl| {
+            if rd.one_to_one() {
+                return false;
+            }
+            // a Lock within another
+            rd.put_changed(gl, &info);
+            if !rd.read {
+                rd.write_back(gl, &info, [0, 0, info.w as i32, info.h as i32]);
+                rd.read = true;
+            }
+            let bytes = (info.h * info.pitch) as usize;
+            rd.locked = Some(mem().slice(info.pixels, bytes).to_vec());
+            true
         })
     })
     .unwrap_or(false)
@@ -2865,48 +3289,40 @@ pub fn lock_picture(surface: u32) -> bool {
 /// Unlock after `lock_part` or `lock_picture`: what was written goes into the picture. Nothing
 /// without one.
 pub fn unlock(surface: u32, stamp: u32) {
-    let open = ahead(surface) && RENDER.with_borrow(|r| r.as_ref().is_some_and(|r| r.open()));
+    let open = ahead(surface) && SIDE.with_borrow(|s| s.seen.is_some_and(|s| s.open));
     if !open {
         return;
     }
     let Some(info) = ddraw::info(surface) else {
         return;
     };
-    with_gl(|gl| {
-        RENDER.with_borrow_mut(|r| {
-            if let Some(r) = r {
-                r.put_part(gl, &info);
-                r.put_changed(gl, &info);
-                r.stamp = stamp;
-            }
-        })
+    now(|| {
+        render(|r, gl| {
+            r.put_part(gl, &info);
+            r.put_changed(gl, &info);
+            r.stamp = stamp;
+        });
     });
 }
 
 fn flush_all() {
-    if let Some(t) = RENDER.with_borrow(|r| r.as_ref().map(|r| r.target)) {
-        flush(t);
+    if let Some(s) = SIDE.with_borrow(|s| s.seen) {
+        flush(s.target);
     }
 }
 
 /// Draw what waits (before a flip shows the picture, and at the end of a scene).
 pub fn finish() {
-    if !RENDER.with_borrow(|r| r.as_ref().is_some_and(|r| r.batch.is_some())) {
-        return;
+    if SIDE.with_borrow(|s| s.waiting) {
+        send(Cmd::Finish);
+        hand_over();
     }
-    with_gl(|gl| {
-        RENDER.with_borrow_mut(|r| {
-            if let Some(r) = r {
-                r.flush_batch(gl);
-            }
-        });
-    });
 }
 
 /// Whether `surface` is the render target and has drawing not written to its pixels.
 pub fn ahead(surface: u32) -> bool {
     surface != 0
-        && RENDER.with_borrow(|r| r.as_ref().is_some_and(|r| r.ahead && r.target == surface))
+        && SIDE.with_borrow(|s| s.seen.is_some_and(|s| s.ahead && s.target == surface))
 }
 
 static SCREEN_SET: AtomicBool = AtomicBool::new(false);
@@ -2914,6 +3330,8 @@ static SCREEN_SET: AtomicBool = AtomicBool::new(false);
 /// DirectDraw shows a picture of its own (menus, films): its size is the screen again.
 pub fn shown_2d() {
     if SCREEN_SET.swap(false, Ordering::Relaxed) {
+        // the last of Direct3D's pictures comes before it
+        shown_wait();
         super::window::set_screen(None);
     }
 }
@@ -2923,29 +3341,73 @@ pub fn shown_2d() {
 /// stamp and keeps its colour (the pixels get the picture written when DirectDraw touches
 /// them).
 pub fn show(stamp: u32) {
-    with_gl(|gl| {
-        RENDER.with_borrow_mut(|r| {
-            if let Some(r) = r {
-                r.resolve(gl);
-                r.take_smoothed(gl);
-            }
+    let size = SIDE.with_borrow_mut(|s| {
+        s.seen.as_mut().map(|s| {
+            s.stamp = stamp;
+            s.shown = true;
+            s.open = false;
+            s.size
         })
     });
-    let shown = RENDER.with_borrow_mut(|r| {
-        r.as_mut().map(|r| {
-            r.stamp = stamp;
-            r.shown = true;
-            r.parted = false;
-            // the flip gave the target other pixels
-            r.read = false;
-            r.locked = None;
-            (r.color, r.phys, r.size)
-        })
+    let Some(size) = size else { return };
+    let underway = BESIDE.get().then(Underway::new);
+    // the mouse is told in the game's pixels, not the picture's
+    SCREEN_SET.store(true, Ordering::Relaxed);
+    super::window::set_screen(Some(size));
+    send(Cmd::Show { stamp, _underway: underway });
+    hand_over();
+}
+
+/// A picture on its way from `show` to the window, until dropped.
+struct Underway;
+
+/// How many pictures are on their way.
+static UNDERWAY: Mutex<u32> = Mutex::new(0);
+static ARRIVED: Condvar = Condvar::new();
+
+impl Underway {
+    /// Waits for the one before. Another thread's too: pictures are shown in the order of their
+    /// flips.
+    fn new() -> Underway {
+        *none_underway() += 1;
+        Underway
+    }
+}
+
+impl Drop for Underway {
+    fn drop(&mut self) {
+        *lock(&UNDERWAY) -= 1;
+        ARRIVED.notify_all();
+    }
+}
+
+fn none_underway() -> MutexGuard<'static, u32> {
+    let mut n = lock(&UNDERWAY);
+    while *n > 0 {
+        n = ARRIVED.wait(n).unwrap_or_else(|e| e.into_inner());
+    }
+    n
+}
+
+/// Wait until the pictures flipped so far are with the present thread (`window::present_wait`).
+pub fn shown_wait() {
+    drop(none_underway());
+}
+
+/// The drawing thread's part of `show`.
+fn show_drawn(stamp: u32) {
+    let shown = render(|r, gl| {
+        r.resolve(gl);
+        r.take_smoothed(gl);
+        r.stamp = stamp;
+        r.shown = true;
+        r.parted = false;
+        // the flip gave the target other pixels
+        r.read = false;
+        r.locked = None;
+        (r.color, r.phys)
     });
-    if let Some((tex, (w, h), size)) = shown {
-        // the mouse is told in the game's pixels, not the picture's
-        SCREEN_SET.store(true, Ordering::Relaxed);
-        super::window::set_screen(Some(size));
+    if let Some((tex, (w, h))) = shown {
         super::window::show_texture(tex, w, h, 1.0);
     }
 }
@@ -2960,11 +3422,13 @@ pub fn blit(dst: u32, src: u32, dr: [i32; 4], sr: [i32; 4], key: Option<(u32, u3
     let Some(info) = ddraw::info(src).filter(|i| matches!(i.bpp, 16 | 32)) else {
         return false;
     };
-    with_gl(|gl| {
-        RENDER.with_borrow_mut(|r| r.as_mut().map(|r| r.blit(gl, src, &info, dr, sr, key)))
-    })
-    .flatten()
-    .is_some()
+    let loaded = SIDE.with_borrow_mut(|s| s.sources.insert((src, key, true), info.stamp));
+    if loaded != Some(info.stamp) {
+        now(|| render(|r, gl| r.blit_source(gl, src, &info, key, true)));
+    }
+    SIDE.with_borrow_mut(Side::drawn);
+    send(Cmd::Blit { src, info: Box::new(info), dr, sr, key });
+    true
 }
 
 // ---- --mem-log
@@ -2995,7 +3459,7 @@ pub fn log_memory() {
     sizes.sort_by_key(|&(s, n)| std::cmp::Reverse(s as u64 * n as u64));
     let sizes: Vec<_> = sizes.iter().take(24).map(|(s, n)| format!("{s}x{n}")).collect();
     let (surfaces, pixels) = ddraw::memory();
-    let (textures, texels) = with_gl(textures_of_all).unwrap_or_default();
+    let (textures, texels) = now(|| with_gl(textures_of_all)).unwrap_or_default();
     let at = super::kernel32::start_time().elapsed().as_secs();
     log!(
         "memory: at {at} s: heap {:.1} MB of {:.1} in {} blocks; {surfaces} surfaces {:.1} MB; \
@@ -3373,6 +3837,13 @@ fn argb(v: u32) -> [f32; 4] {
     [16, 8, 0, 24].map(|s| (v >> s & 0xff) as f32 / 255.0)
 }
 
+/// Whether a pixel put into a framebuffer of `phys` comes back as it was: each of the target's
+/// is one of the framebuffer's, and every bit of it is a colour's.
+fn exact(phys: (u32, u32), size: (u32, u32), info: &ddraw::Info) -> bool {
+    let [flags, r, g, b, _] = info.fmt;
+    phys == size && info.bpp == 16 && flags & 1 == 0 && r | g | b == 0xffff
+}
+
 impl Render {
     /// Delete the objects made here.
     fn delete(self, gl: &glow::Context) {
@@ -3459,13 +3930,13 @@ impl Render {
                 vao,
                 vbo,
                 textures: HashMap::new(),
-                smoother: None,
+                smooth: false,
+            smoother: None,
                 blits: HashMap::new(),
                 applied: None,
                 params: HashMap::new(),
                 batch: None,
-                batch_of: None,
-                spare: Vec::new(),
+                    spare: Vec::new(),
                 moving: Vec::new(),
                 part: None,
                 parted: false,
@@ -3540,6 +4011,12 @@ impl Render {
         )
     }
 
+    /// The framebuffer for a target in a window of `win`: how wide, its size and its samples.
+    fn shape(info: &ddraw::Info, win: (u32, u32), wide_on: bool, msaa: u32) -> (f64, (u32, u32), u32) {
+        let wide = Render::wide_for((info.w, info.h), win, wide_on);
+        (wide, Render::phys((info.w, info.h), win, wide), if msaa < 2 { 0 } else { msaa })
+    }
+
     /// Bind the framebuffer for `target`: sized for it in a window of `win`, holding its pixels.
     fn bind(
         &mut self,
@@ -3548,11 +4025,9 @@ impl Render {
         info: &ddraw::Info,
         win: (u32, u32),
         wide_on: bool,
+        msaa: u32,
     ) {
-        let wide = Render::wide_for((info.w, info.h), win, wide_on);
-        let phys = Render::phys((info.w, info.h), win, wide);
-        let samples = msaa().min(self.ms_max);
-        let samples = if samples < 2 { 0 } else { samples };
+        let (wide, phys, samples) = Render::shape(info, win, wide_on, msaa.min(self.ms_max));
         // a new size (or MSAA) only between pictures (or with nothing drawn): the drawing is lost
         let resize = (phys != self.phys || samples != self.samples) && (self.shown || !self.ahead);
         self.shown = false;
@@ -3687,11 +4162,8 @@ impl Render {
         self.phys == self.size
     }
 
-    /// Whether a pixel put into the framebuffer comes back as it was: `one_to_one`, and every
-    /// bit of it is a colour's.
     fn exact(&self, info: &ddraw::Info) -> bool {
-        let [flags, r, g, b, _] = info.fmt;
-        self.one_to_one() && info.bpp == 16 && flags & 1 == 0 && r | g | b == 0xffff
+        exact(self.phys, self.size, info)
     }
 
     /// Write the rectangle `r` (inside the target) of the colour texture to the target's pixels.
@@ -4042,6 +4514,20 @@ impl Render {
         }
     }
 
+    /// A surface is gone: its GL textures go.
+    fn forget(&mut self, gl: &glow::Context, surface: u32) {
+        self.flush_batch(gl);
+        let variants = self.textures.remove(&surface).unwrap_or_default();
+        let blits = self.blits.extract_if(|k, _| k.0 == surface).map(|(_, t)| t);
+        for t in variants.into_iter().map(|(_, t)| t).chain(blits) {
+            self.params.remove(&t.tex);
+            // (a name may come again: nothing is set for it any more)
+            self.applied = None;
+            // SAFETY: a texture made here, no draw waits with it
+            unsafe { gl.delete_texture(t.tex) };
+        }
+    }
+
     fn clear(
         &mut self,
         gl: &glow::Context,
@@ -4051,6 +4537,7 @@ impl Render {
         color: u32,
         z: f32,
     ) {
+        self.shown = false;
         self.flush_batch(gl);
         // sets the colour and depth masks and the scissor
         self.applied = None;
@@ -4093,27 +4580,21 @@ impl Render {
         }
     }
 
-    /// The GL texture of a texture surface, loaded again when its pixels changed.
-    fn texture(
-        &mut self,
-        gl: &glow::Context,
-        surface: u32,
-        repeat: [bool; 2],
-    ) -> Option<(glow::Texture, bool, bool)> {
-        // the common case, the pixels as uploaded: no copy of the surface's description
-        let stamp = ddraw::stamp(surface)?;
-        let smoothing = || crate::game::game().d3d_smooth_dxt1().then_some(repeat);
-        if let Some(variants) = self.textures.get(&surface) {
-            for (kind, t) in variants {
-                if t.stamp == stamp && (*kind == Upload::Other || *kind == Upload::Dxt1(smoothing())) {
-                    return Some((t.tex, t.keyed, t.alpha));
-                }
-            }
-        }
-        let info = ddraw::info(surface)?;
+    /// The GL texture of a texture surface (`load` loaded it, before this draw), whether it has
+    /// transparent texels from a colour key, and alpha of its own.
+    fn texture(&self, surface: u32, repeat: [bool; 2]) -> Option<(glow::Texture, bool, bool)> {
+        let dxt1 = Upload::Dxt1(self.smooth.then_some(repeat));
+        let mut variants = self.textures.get(&surface)?.iter();
+        let (_, t) = variants.find(|(k, _)| *k == Upload::Other || *k == dxt1)?;
+        Some((t.tex, t.keyed, t.alpha))
+    }
+
+    /// Load a texture surface's pixels, unless they are as loaded before. DXT1 is smoothed
+    /// where `axes` (those it repeats on) are given.
+    fn load(&mut self, gl: &glow::Context, surface: u32, axes: Option<[bool; 2]>) {
+        let Some(info) = ddraw::info(surface) else { return };
         let code = ddraw::fourcc(&info.fmt);
         let (kind, smooth) = if code == Some(dxt::DXT1) {
-            let axes = smoothing();
             (Upload::Dxt1(axes), axes)
         } else {
             (Upload::Other, None)
@@ -4121,6 +4602,13 @@ impl Render {
         // waiting draws may use the texture's old pixels
         self.flush_batch(gl);
         let variants = self.textures.entry(surface).or_default();
+        // (a surface's memory may come again with another format)
+        for (_, old) in variants.extract_if(.., |(k, _)| matches!(k, Upload::Other) != (kind == Upload::Other)) {
+            self.params.remove(&old.tex);
+            self.applied = None;
+            // SAFETY: a texture made here, no draw waits with it
+            unsafe { gl.delete_texture(old.tex) };
+        }
         let t = match variants.iter().position(|(k, _)| *k == kind) {
             Some(i) => &mut variants[i].1,
             None => {
@@ -4137,6 +4625,7 @@ impl Render {
             }
         };
         if t.stamp != info.stamp {
+            log_move("texture", (info.w * info.h) as i32);
             t.finer = false;
             t.size = (info.w, info.h);
             // v = 0 is the top row, GL's t = 0 the first row
@@ -4173,7 +4662,6 @@ impl Render {
             self.params.remove(&t.tex);
             self.applied = None;
         }
-        Some((t.tex, t.keyed, t.alpha))
     }
 
     /// At a flip: the textures smoothed since the last one (`Smoother`) take their new pixels,
@@ -4239,6 +4727,7 @@ impl Render {
             size: (info.w, info.h),
         });
         if t.stamp != info.stamp {
+            log_move("source", (info.w * info.h) as i32);
             // only the key makes a texel transparent, not an alpha of its own
             let [flags, r, g, b, _] = info.fmt;
             let opaque = ddraw::Info {
@@ -4366,25 +4855,8 @@ impl Render {
         self.queue(gl, pipe, &quad);
     }
 
-    /// Add a draw to the waiting ones if nothing it comes from has changed since the last of
-    /// them: no state to work out, no texture or target to look up. Not the 2D ones, which may
-    /// be smoothed each by its own corners (`enlarged`).
-    fn join(&mut self, of: BatchOf, verts: &mut [Vertex]) -> bool {
-        if self.batch_of != Some(of) || self.batch.as_ref().is_none_or(|(p, _)| p.depth.is_none()) {
-            return false;
-        }
-        self.full_screen(verts);
-        if let Some((_, v)) = &mut self.batch {
-            v.extend_from_slice(verts);
-        }
-        self.ahead = true;
-        self.read = false;
-        true
-    }
-
     /// Queue vertices to draw with `pipe`: they join the waiting ones when its state is theirs.
     fn queue(&mut self, gl: &glow::Context, pipe: Pipe, verts: &[Vertex]) {
-        self.batch_of = None;
         match &mut self.batch {
             Some((p, v)) if *p == pipe => v.extend_from_slice(verts),
             _ => {
@@ -4400,7 +4872,7 @@ impl Render {
     }
 
     /// A texture stage's sampler: the stage's texture with its filter and wrap.
-    fn sampler(&mut self, gl: &glow::Context, st: &State, stage: usize) -> Option<(Sampler, bool, bool)> {
+    fn sampler(&self, st: &State, stage: usize) -> Option<(Sampler, bool, bool)> {
         let s = st.tex[stage];
         if s == 0 {
             return None;
@@ -4420,13 +4892,8 @@ impl Render {
             _ if filter == 0 => (glow::LINEAR, 1),
             _ => (glow::LINEAR_MIPMAP_LINEAR, filter.max(1) as i32),
         };
-        let wrap = |a: u32| match a {
-            2 => glow::MIRRORED_REPEAT,
-            3 | 4 => glow::CLAMP_TO_EDGE,
-            _ => glow::REPEAT,
-        } as i32;
-        let uv = [wrap(ts[TSS_ADDRESSU]), wrap(ts[TSS_ADDRESSV])];
-        let (tex, keyed, alpha) = self.texture(gl, s, uv.map(|v| v == glow::REPEAT as i32))?;
+        let uv = st.wrap(stage);
+        let (tex, keyed, alpha) = self.texture(s, uv.map(|v| v == glow::REPEAT as i32))?;
         Some((
             Sampler {
                 tex,
@@ -4443,15 +4910,29 @@ impl Render {
         ))
     }
 
-    /// Queue a draw: it joins the waiting ones when its state is theirs.
-    fn draw(&mut self, gl: &glow::Context, st: &State, mode: u32, verts: &mut [Vertex]) {
-        let mut pipe = self.pipe(gl, st, mode);
-        let enlarged = self.enlarged(st, &pipe, verts);
-        if enlarged.kind != 0 {
-            pipe.fs.enlarged = enlarged.kind;
-            enlarged.put(verts);
+    /// Queue draws with the same state, each up to its end in `verts`: they join the waiting ones when their state is theirs.
+    fn draws(&mut self, gl: &glow::Context, st: &State, mode: u32, verts: &mut [Vertex], ends: &[usize]) {
+        self.shown = false;
+        let pipe = self.pipe(st, mode);
+        let mut at = 0;
+        for &end in ends {
+            let vs = &mut verts[at..end];
+            at = end;
+            self.full_screen(vs);
+            // (only without depth, `enlarged`: what is left is queued at once)
+            if pipe.depth.is_none() {
+                let mut pipe = pipe;
+                let enlarged = self.enlarged(st, &pipe, vs);
+                if enlarged.kind != 0 {
+                    pipe.fs.enlarged = enlarged.kind;
+                    enlarged.put(vs);
+                }
+                self.queue(gl, pipe, vs);
+            }
         }
-        self.queue(gl, pipe, verts);
+        if pipe.depth.is_some() {
+            self.queue(gl, pipe, verts);
+        }
     }
 
     /// Framebuffer pixels per pixel of the game.
@@ -4494,9 +4975,10 @@ impl Render {
     }
 
     /// The state a draw of primitives `mode` gets from the device's state.
-    fn pipe(&mut self, gl: &glow::Context, st: &State, mode: u32) -> Pipe {
+    fn pipe(&self, st: &State, mode: u32) -> Pipe {
         let rs = &st.rs;
-        let s0 = self.sampler(gl, st, 0);
+        let s0 = self.sampler(st, 0);
+        // (`State::stages` names the same ones)
         // stage 1 only when stage 0 is on. Environment bump mapping (stage 1 BUMPENVMAP, with
         // luminance: its texture holds offsets for stage 2's texture coordinates, no colours):
         // stage 2 is drawn as our second stage, stage 1's texture its offsets (`FS`)
@@ -4504,14 +4986,14 @@ impl Render {
         let op1 = st.tss[1][TSS_COLOROP];
         let bump_op = matches!(op1, TOP_BUMPENVMAP | TOP_BUMPENVMAPLUMINANCE);
         let offsets = if on0 && bump_op && st.tss[2][TSS_COLOROP] != 1 {
-            self.sampler(gl, st, 1)
+            self.sampler(st, 1)
         } else {
             None
         };
         let bump = offsets.is_some();
         let second = if bump { 2 } else { 1 };
         let on1 = on0 && op1 != 1 && (bump || !bump_op);
-        let s1 = if on1 { self.sampler(gl, st, second) } else { None };
+        let s1 = if on1 { self.sampler(st, second) } else { None };
         let colorkey = rs[RS_COLORKEYENABLE] != 0;
         let ops = |stage: usize, alpha: bool| {
             let t = &st.tss[stage];
@@ -4640,7 +5122,6 @@ impl Render {
 
     /// Draw the waiting draws.
     fn flush_batch(&mut self, gl: &glow::Context) {
-        self.batch_of = None;
         let Some((pipe, verts)) = self.batch.take() else {
             return;
         };
@@ -4860,6 +5341,8 @@ mod tests {
         thread_local! {
             static GL: RefCell<Option<Rc<glow::Context>>> = const { RefCell::new(None) };
             pub static MSAA: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+            /// draw on a thread of its own (`twice`)
+            pub static OWN_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
             /// what `log_move` was told: "read" or "load", and the pixels
             pub static MOVED: RefCell<Vec<(&'static str, i32)>> = const { RefCell::new(Vec::new()) };
         }
@@ -4907,8 +5390,20 @@ mod tests {
             true
         }
 
+        /// What the drawing thread moved, on its way to the one that waits for it.
+        static ON_THE_WAY: std::sync::Mutex<Vec<(&'static str, i32)>> = std::sync::Mutex::new(Vec::new());
+
+        pub fn hand_moved() {
+            super::super::lock(&ON_THE_WAY).append(&mut MOVED.take());
+        }
+
+        pub fn take_moved() {
+            MOVED.with_borrow_mut(|m| m.append(&mut super::super::lock(&ON_THE_WAY)));
+        }
+
         /// What moved since the last call: (reads, loads) in pixels.
         pub fn moved() -> (Vec<i32>, Vec<i32>) {
+            super::super::now(|| ());
             let m = MOVED.take();
             let of = |k| m.iter().filter(|e| e.0 == k).map(|e| e.1).collect();
             (of("read"), of("load"))
@@ -5024,6 +5519,23 @@ mod tests {
         (ch(c >> 16, 31) << 11 | ch(c >> 8, 63) << 5 | ch(c, 31)) as u16
     }
 
+    /// A test with the drawing on its own thread, and on a thread beside it.
+    #[cfg(windows)]
+    fn twice(test: impl Fn() + Send + Sync) {
+        for beside in [false, true] {
+            std::thread::scope(|s| {
+                let run = || {
+                    gl::OWN_THREAD.set(beside);
+                    test();
+                    assert_eq!(draws_beside(), beside && gl::current().is_some());
+                    thread_gone();
+                };
+                let ended = s.spawn(run).join();
+                assert!(ended.is_ok(), "on a drawing thread: {beside}");
+            });
+        }
+    }
+
     /// A thread that ends leaves no GL objects behind: the contexts share them.
     #[cfg(windows)]
     #[test]
@@ -5081,86 +5593,88 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn directdraw_on_a_render_target() {
-        let _guard = lock(&DEVICE_TEST);
-        let mut call = caller();
-        if !gl::make() {
-            return;
-        }
-        let p = alloc(0x400);
-        for (fmt, lossless, samples) in [
-            (ddraw::RGB565, true, 0),
-            (ddraw::RGB565, true, 4),
-            (ddraw::RGB555, false, 0),
-        ] {
-            gl::MSAA.set(samples);
-            let target = surface(&mut call, p, (W, H), fmt);
-            let twin = surface(&mut call, p, (W, H), fmt);
-            let art = surface(&mut call, p, (40, 30), fmt);
-            let mut s = Scene::new(&mut call, target, p);
-            s.lock(art, None, |a, pitch| {
-                for (x, y) in (0..30).flat_map(|y| (0..40).map(move |x| (x, y))) {
-                    let v = if (x / 3 + y / 5) % 3 == 0 { 0x1f } else { x * 1601 + y * 97 };
-                    mem().wr16(a + y * pitch + 2 * x, v as u16 & 0x7fff);
+        twice(|| {
+            let _guard = lock(&DEVICE_TEST);
+            let mut call = caller();
+            if !gl::make() {
+                return;
+            }
+            let p = alloc(0x400);
+            for (fmt, lossless, samples) in [
+                (ddraw::RGB565, true, 0),
+                (ddraw::RGB565, true, 4),
+                (ddraw::RGB555, false, 0),
+            ] {
+                gl::MSAA.set(samples);
+                let target = surface(&mut call, p, (W, H), fmt);
+                let twin = surface(&mut call, p, (W, H), fmt);
+                let art = surface(&mut call, p, (40, 30), fmt);
+                let mut s = Scene::new(&mut call, target, p);
+                s.lock(art, None, |a, pitch| {
+                    for (x, y) in (0..30).flat_map(|y| (0..40).map(move |x| (x, y))) {
+                        let v = if (x / 3 + y / 5) % 3 == 0 { 0x1f } else { x * 1601 + y * 97 };
+                        mem().wr16(a + y * pitch + 2 * x, v as u16 & 0x7fff);
+                    }
+                });
+                mem().wr32(p, 0x1f);
+                mem().wr32(p + 4, 0x1f);
+                assert_eq!((s.call)(ddraw::SURFACE[29].2, &[art, 8, p]), OK);
+
+                // a frame as the game's: old picture, whole fill, blits, then drawing
+                s.draw([0, 0, W, H], 0xff12_3456);
+                assert!(ahead(target));
+                gl::moved();
+                let steps: [(Option<[i32; 4]>, Option<[i32; 4]>, bool); 6] = [
+                    (Some([3, 2, 43, 32]), None, false),
+                    (Some([20, 10, 60, 40]), None, true),
+                    (None, None, false),                              // enlarged by 1.6
+                    (Some([5, 5, 22, 18]), None, true),               // made smaller
+                    (Some([1, 30, 60, 47]), Some([7, 3, 20, 29]), true), // part, both ways
+                    (Some([50, 40, 90, 70]), None, true),             // over the edge
+                ];
+                for d in [target, twin] {
+                    s.fill(d, None, 0x2a5a);
+                    for (dr, sr, key) in steps {
+                        s.blt(d, dr, art, sr, key);
+                    }
+                    s.fill(d, Some([10, 20, 17, 23]), 0x1234);
+                    s.fill(d, Some([-5, 40, 4, 99]), 0x4321);
                 }
-            });
-            mem().wr32(p, 0x1f);
-            mem().wr32(p + 4, 0x1f);
-            assert_eq!((s.call)(ddraw::SURFACE[29].2, &[art, 8, p]), OK);
+                assert_eq!(gl::moved(), (vec![], vec![]), "nothing to read or load");
+                assert!(!ahead(target), "the pixels are current");
+                assert_eq!(s.pixels(target), s.pixels(twin));
 
-            // a frame as the game's: old picture, whole fill, blits, then drawing
-            s.draw([0, 0, W, H], 0xff12_3456);
-            assert!(ahead(target));
-            gl::moved();
-            let steps: [(Option<[i32; 4]>, Option<[i32; 4]>, bool); 6] = [
-                (Some([3, 2, 43, 32]), None, false),
-                (Some([20, 10, 60, 40]), None, true),
-                (None, None, false),                              // enlarged by 1.6
-                (Some([5, 5, 22, 18]), None, true),               // made smaller
-                (Some([1, 30, 60, 47]), Some([7, 3, 20, 29]), true), // part, both ways
-                (Some([50, 40, 90, 70]), None, true),             // over the edge
-            ];
-            for d in [target, twin] {
-                s.fill(d, None, 0x2a5a);
-                for (dr, sr, key) in steps {
-                    s.blt(d, dr, art, sr, key);
+                // the framebuffer holds the same: after a draw all of it comes from there
+                let mut want = s.pixels(twin);
+                s.fill(target, None, 0);
+                for (dr, sr, key) in [(None, None, false)].into_iter().chain(steps) {
+                    s.blt(target, dr, art, sr, key);
+                    s.blt(twin, dr, art, sr, key);
                 }
-                s.fill(d, Some([10, 20, 17, 23]), 0x1234);
-                s.fill(d, Some([-5, 40, 4, 99]), 0x4321);
-            }
-            assert_eq!(gl::moved(), (vec![], vec![]), "nothing to read or load");
-            assert!(!ahead(target), "the pixels are current");
-            assert_eq!(s.pixels(target), s.pixels(twin));
+                s.draw([30, 20, 31, 21], 0xffff_ffff);
+                want.clear();
+                want.extend(s.pixels(twin));
+                want[20 * W as usize + 30] = if lossless { 0xffff } else { 0x7fff };
+                gl::moved();
+                assert_eq!(s.pixels(target), want);
+                assert_eq!(gl::moved().0, [W * H]);
 
-            // the framebuffer holds the same: after a draw all of it comes from there
-            let mut want = s.pixels(twin);
-            s.fill(target, None, 0);
-            for (dr, sr, key) in [(None, None, false)].into_iter().chain(steps) {
-                s.blt(target, dr, art, sr, key);
-                s.blt(twin, dr, art, sr, key);
+                // part filled over a drawn picture: by GL only where it comes back exactly
+                s.draw([0, 0, W, H], 0xff80_40c0);
+                gl::moved();
+                s.fill(target, Some([8, 8, 24, 16]), 0x3def);
+                assert_eq!(gl::moved().0.is_empty(), lossless);
+                assert_eq!(ahead(target), lossless);
+                let px = s.pixels(target);
+                assert_eq!(px[8 * W as usize + 8], 0x3def);
+                assert_eq!(px[15 * W as usize + 23], 0x3def);
+                if lossless {
+                    assert_eq!(px[8 * W as usize + 7], rgb565(0x8040c0));
+                    assert_eq!(px[16 * W as usize + 8], rgb565(0x8040c0));
+                }
             }
-            s.draw([30, 20, 31, 21], 0xffff_ffff);
-            want.clear();
-            want.extend(s.pixels(twin));
-            want[20 * W as usize + 30] = if lossless { 0xffff } else { 0x7fff };
-            gl::moved();
-            assert_eq!(s.pixels(target), want);
-            assert_eq!(gl::moved().0, [W * H]);
-
-            // part filled over a drawn picture: by GL only where it comes back exactly
-            s.draw([0, 0, W, H], 0xff80_40c0);
-            gl::moved();
-            s.fill(target, Some([8, 8, 24, 16]), 0x3def);
-            assert_eq!(gl::moved().0.is_empty(), lossless);
-            assert_eq!(ahead(target), lossless);
-            let px = s.pixels(target);
-            assert_eq!(px[8 * W as usize + 8], 0x3def);
-            assert_eq!(px[15 * W as usize + 23], 0x3def);
-            if lossless {
-                assert_eq!(px[8 * W as usize + 7], rgb565(0x8040c0));
-                assert_eq!(px[16 * W as usize + 8], rgb565(0x8040c0));
-            }
-        }
-        free(p);
+            free(p);
+        });
     }
 
     /// Draw, then Lock: the drawn pixels, read once. A small Lock moves only its part, both
@@ -5168,13 +5682,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn reading_a_drawn_picture() {
-        reading(0);
+        twice(|| {
+            reading(0);
+        });
     }
 
     #[cfg(windows)]
     #[test]
     fn reading_a_drawn_picture_msaa() {
-        reading(4);
+        twice(|| {
+            reading(4);
+        });
     }
 
     #[cfg(windows)]
@@ -5244,70 +5762,72 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn cutouts_are_antialiased() {
-        let _guard = lock(&DEVICE_TEST);
-        let mut call = caller();
-        if !gl::make() {
-            return;
-        }
-        gl::MSAA.set(4);
-        let p = alloc(0x400);
-        let target = surface(&mut call, p, (W, H), ddraw::RGB565);
-        let art = surface(&mut call, p, (8, 8), [0x41, 0x0f00, 0x00f0, 0x000f, 0xf000]);
-        let mut s = Scene::new(&mut call, target, p);
-        // white, the left half transparent
-        s.lock(art, None, |a, pitch| {
-            for (x, y) in (0..8).flat_map(|y| (0..8).map(move |x| (x, y))) {
-                mem().wr16(a + y * pitch + 2 * x, if x < 4 { 0x0fff } else { 0xffff });
+        twice(|| {
+            let _guard = lock(&DEVICE_TEST);
+            let mut call = caller();
+            if !gl::make() {
+                return;
             }
-        });
-        let dev = s.dev;
-        for (k, v) in [(TSS_MAGFILTER, 2), (TSS_MINFILTER, 2), (TSS_ADDRESSU, 3)] {
-            (s.call)(dev_set_texture_stage_state, &[dev, 0, k as u32, v]);
-        }
-        (s.call)(dev_set_render_state, &[dev, RS_ALPHAREF as u32, 0x60]);
-        (s.call)(dev_set_render_state, &[dev, RS_ALPHAFUNC as u32, 5]);
-        // a row of the picture (green, 0...63). The alpha crosses the reference in the middle
-        // of column 31.
-        let mut row = |depth: u32| {
-            for (k, v) in [(RS_ALPHATESTENABLE, 0), (RS_ZENABLE, 0)] {
-                (s.call)(dev_set_render_state, &[dev, k as u32, v]);
-            }
-            (s.call)(dev7_set_texture, &[dev, 0, 0]);
-            s.draw([0, 0, W, H], 0xff00_0000);
-            for (k, v) in [(RS_ALPHATESTENABLE, 1), (RS_ZENABLE, depth)] {
-                (s.call)(dev_set_render_state, &[dev, k as u32, v]);
-            }
-            (s.call)(dev7_set_texture, &[dev, 0, art]);
-            let v = s.p + 0x100;
-            for (k, (x, y)) in (0..).zip([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0f32)]) {
-                let words = [x * 65.0 - 0.5, y * 48.0 - 0.5, 0.0, 1.0].map(f32::to_bits);
-                let all = words.into_iter().chain([u32::MAX, 0, x.to_bits(), y.to_bits()]);
-                for (i, w) in (0..).zip(all) {
-                    mem().wr32(v + 32 * k + 4 * i, w);
+            gl::MSAA.set(4);
+            let p = alloc(0x400);
+            let target = surface(&mut call, p, (W, H), ddraw::RGB565);
+            let art = surface(&mut call, p, (8, 8), [0x41, 0x0f00, 0x00f0, 0x000f, 0xf000]);
+            let mut s = Scene::new(&mut call, target, p);
+            // white, the left half transparent
+            s.lock(art, None, |a, pitch| {
+                for (x, y) in (0..8).flat_map(|y| (0..8).map(move |x| (x, y))) {
+                    mem().wr16(a + y * pitch + 2 * x, if x < 4 { 0x0fff } else { 0xffff });
                 }
+            });
+            let dev = s.dev;
+            for (k, v) in [(TSS_MAGFILTER, 2), (TSS_MINFILTER, 2), (TSS_ADDRESSU, 3)] {
+                (s.call)(dev_set_texture_stage_state, &[dev, 0, k as u32, v]);
             }
-            assert_eq!((s.call)(dev_draw_primitive, &[dev, 5, 0x1c4, v, 4, 0]), OK);
-            let px = s.pixels(target);
-            px[24 * W as usize..][..W as usize].iter().map(|v| v >> 5 & 63).collect::<Vec<_>>()
-        };
-        let smooth = |r: &[u16]| {
-            assert!(r[..31].iter().all(|&v| v == 0), "{r:?}");
-            assert!(r[32..].iter().all(|&v| v == 63), "{r:?}");
-            assert!((12..=52).contains(&r[31]), "{r:?}");
-        };
-        let hard = |r: &[u16]| assert!(r.iter().all(|&v| v == 0 || v == 63), "{r:?}");
-        hard(&row(0));
-        smooth(&row(1));
-        assert_eq!(last_cut(), Cut::Sampled);
-        // GL without shading at each sample
-        let gl = gl::current().unwrap();
-        let sampled = RENDER.with_borrow_mut(|r| r.as_mut().unwrap().sampled.take());
-        super::super::gl::delete_program(&gl, sampled.unwrap().prog);
-        smooth(&row(1));
-        assert_eq!(last_cut(), Cut::Covered);
-        hard(&row(0));
-        gl::MSAA.set(0);
-        free(p);
+            (s.call)(dev_set_render_state, &[dev, RS_ALPHAREF as u32, 0x60]);
+            (s.call)(dev_set_render_state, &[dev, RS_ALPHAFUNC as u32, 5]);
+            // a row of the picture (green, 0...63). The alpha crosses the reference in the middle
+            // of column 31.
+            let mut row = |depth: u32| {
+                for (k, v) in [(RS_ALPHATESTENABLE, 0), (RS_ZENABLE, 0)] {
+                    (s.call)(dev_set_render_state, &[dev, k as u32, v]);
+                }
+                (s.call)(dev7_set_texture, &[dev, 0, 0]);
+                s.draw([0, 0, W, H], 0xff00_0000);
+                for (k, v) in [(RS_ALPHATESTENABLE, 1), (RS_ZENABLE, depth)] {
+                    (s.call)(dev_set_render_state, &[dev, k as u32, v]);
+                }
+                (s.call)(dev7_set_texture, &[dev, 0, art]);
+                let v = s.p + 0x100;
+                for (k, (x, y)) in (0..).zip([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0f32)]) {
+                    let words = [x * 65.0 - 0.5, y * 48.0 - 0.5, 0.0, 1.0].map(f32::to_bits);
+                    let all = words.into_iter().chain([u32::MAX, 0, x.to_bits(), y.to_bits()]);
+                    for (i, w) in (0..).zip(all) {
+                        mem().wr32(v + 32 * k + 4 * i, w);
+                    }
+                }
+                assert_eq!((s.call)(dev_draw_primitive, &[dev, 5, 0x1c4, v, 4, 0]), OK);
+                let px = s.pixels(target);
+                px[24 * W as usize..][..W as usize].iter().map(|v| v >> 5 & 63).collect::<Vec<_>>()
+            };
+            let smooth = |r: &[u16]| {
+                assert!(r[..31].iter().all(|&v| v == 0), "{r:?}");
+                assert!(r[32..].iter().all(|&v| v == 63), "{r:?}");
+                assert!((12..=52).contains(&r[31]), "{r:?}");
+            };
+            let hard = |r: &[u16]| assert!(r.iter().all(|&v| v == 0 || v == 63), "{r:?}");
+            hard(&row(0));
+            smooth(&row(1));
+            assert_eq!(last_cut(), Cut::Sampled);
+            // GL without shading at each sample
+            now(|| {
+                render(|r, gl| super::super::gl::delete_program(gl, r.sampled.take().unwrap().prog))
+            });
+            smooth(&row(1));
+            assert_eq!(last_cut(), Cut::Covered);
+            hard(&row(0));
+            gl::MSAA.set(0);
+            free(p);
+        });
     }
 
     /// Draws whose state has not changed are added to the waiting ones without a look at it
@@ -5316,65 +5836,120 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn draws_join_while_nothing_changes() {
-        let _guard = lock(&DEVICE_TEST);
-        let mut call = caller();
-        if !gl::make() {
-            return;
-        }
-        let p = alloc(0x400);
-        let target = surface(&mut call, p, (W, H), ddraw::RGB565);
-        let arts = [0, 1].map(|_| surface(&mut call, p, (8, 8), ddraw::RGB565));
-        let mut s = Scene::new(&mut call, target, p);
-        let paint = |s: &mut Scene<_>, art: u32, c: u16| {
-            s.lock(art, None, |a, pitch| {
-                (0..64).for_each(|k| mem().wr16(a + k / 8 * pitch + k % 8 * 2, c));
-            });
-        };
-        paint(&mut s, arts[0], 0xf800);
-        paint(&mut s, arts[1], 0x001f);
-        s.fill(target, None, 0);
-        let dev = s.dev;
-        let waiting = || {
-            RENDER.with_borrow(|r| r.as_ref().and_then(|r| r.batch.as_ref()).map_or(0, |b| b.1.len()))
-        };
-        (s.call)(dev_set_render_state, &[dev, RS_ZENABLE as u32, 1]);
-        (s.call)(dev_set_render_state, &[dev, RS_ZFUNC as u32, 8]);
-        (s.call)(dev7_set_texture, &[dev, 0, arts[0]]);
-        let column = |k: i32| [4 * k, 0, 4 * k + 4, H];
-        s.draw(column(0), 0xffff_ffff);
-        s.draw(column(1), 0xffff_ffff);
-        // the same again is no change
-        (s.call)(dev7_set_texture, &[dev, 0, arts[0]]);
-        (s.call)(dev_set_render_state, &[dev, RS_ZFUNC as u32, 8]);
-        s.draw(column(2), 0xffff_ffff);
-        assert_eq!(waiting(), 18, "one batch");
-        // the texture's pixels, with no call to the device
-        paint(&mut s, arts[0], 0x07e0);
-        s.draw(column(3), 0xffff_ffff);
-        assert_eq!(waiting(), 6);
-        (s.call)(dev7_set_texture, &[dev, 0, arts[1]]);
-        s.draw(column(4), 0xffff_ffff);
-        // added to what is there
-        for (k, v) in [(RS_ALPHABLENDENABLE, 1), (RS_SRCBLEND, 2), (RS_DESTBLEND, 2)] {
-            (s.call)(dev_set_render_state, &[dev, k as u32, v]);
-        }
-        s.draw(column(0), 0xffff_ffff);
-        (s.call)(dev_set_render_state, &[dev, RS_ALPHABLENDENABLE as u32, 0]);
-        s.draw(column(1), 0xffff_ffff);
-        let row = |px: Vec<u16>| (0..6).map(|k| px[4 * k + 1]).collect::<Vec<_>>();
-        assert_eq!(row(s.pixels(target)), [0xf81f, 0x001f, 0xf800, 0x07e0, 0x001f, 0]);
-        // the target written by DirectDraw: the next draw is over the new pixels
-        s.draw(column(2), 0xffff_ffff);
-        s.fill(target, None, 0xffff);
-        s.draw(column(5), 0xffff_ffff);
-        assert_eq!(row(s.pixels(target)), [0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0x001f]);
-        free(p);
+        twice(|| {
+            let _guard = lock(&DEVICE_TEST);
+            let mut call = caller();
+            if !gl::make() {
+                return;
+            }
+            let p = alloc(0x400);
+            let target = surface(&mut call, p, (W, H), ddraw::RGB565);
+            let arts = [0, 1].map(|_| surface(&mut call, p, (8, 8), ddraw::RGB565));
+            let mut s = Scene::new(&mut call, target, p);
+            let paint = |s: &mut Scene<_>, art: u32, c: u16| {
+                s.lock(art, None, |a, pitch| {
+                    (0..64).for_each(|k| mem().wr16(a + k / 8 * pitch + k % 8 * 2, c));
+                });
+            };
+            paint(&mut s, arts[0], 0xf800);
+            paint(&mut s, arts[1], 0x001f);
+            s.fill(target, None, 0);
+            let dev = s.dev;
+            let waiting = || {
+                now(|| render(|r, _| r.batch.as_ref().map_or(0, |b| b.1.len()))).unwrap()
+            };
+            (s.call)(dev_set_render_state, &[dev, RS_ZENABLE as u32, 1]);
+            (s.call)(dev_set_render_state, &[dev, RS_ZFUNC as u32, 8]);
+            (s.call)(dev7_set_texture, &[dev, 0, arts[0]]);
+            let column = |k: i32| [4 * k, 0, 4 * k + 4, H];
+            s.draw(column(0), 0xffff_ffff);
+            s.draw(column(1), 0xffff_ffff);
+            // the same again is no change
+            (s.call)(dev7_set_texture, &[dev, 0, arts[0]]);
+            (s.call)(dev_set_render_state, &[dev, RS_ZFUNC as u32, 8]);
+            s.draw(column(2), 0xffff_ffff);
+            assert_eq!(waiting(), 18, "one batch");
+            // the texture's pixels, with no call to the device
+            paint(&mut s, arts[0], 0x07e0);
+            s.draw(column(3), 0xffff_ffff);
+            assert_eq!(waiting(), 6);
+            (s.call)(dev7_set_texture, &[dev, 0, arts[1]]);
+            s.draw(column(4), 0xffff_ffff);
+            // added to what is there
+            for (k, v) in [(RS_ALPHABLENDENABLE, 1), (RS_SRCBLEND, 2), (RS_DESTBLEND, 2)] {
+                (s.call)(dev_set_render_state, &[dev, k as u32, v]);
+            }
+            s.draw(column(0), 0xffff_ffff);
+            (s.call)(dev_set_render_state, &[dev, RS_ALPHABLENDENABLE as u32, 0]);
+            s.draw(column(1), 0xffff_ffff);
+            let row = |px: Vec<u16>| (0..6).map(|k| px[4 * k + 1]).collect::<Vec<_>>();
+            assert_eq!(row(s.pixels(target)), [0xf81f, 0x001f, 0xf800, 0x07e0, 0x001f, 0]);
+            // the target written by DirectDraw: the next draw is over the new pixels
+            s.draw(column(2), 0xffff_ffff);
+            s.fill(target, None, 0xffff);
+            s.draw(column(5), 0xffff_ffff);
+            assert_eq!(row(s.pixels(target)), [0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0x001f]);
+            free(p);
+        });
+    }
+
+    /// More draws than one `Work` takes, with other states and with the same, other pixels of
+    /// their texture and blits between them: all in their order.
+    #[cfg(windows)]
+    #[test]
+    fn many_draws_in_their_order() {
+        twice(|| {
+            let _guard = lock(&DEVICE_TEST);
+            let mut call = caller();
+            if !gl::make() {
+                return;
+            }
+            let p = alloc(0x400);
+            let target = surface(&mut call, p, (W, H), ddraw::RGB565);
+            let art = surface(&mut call, p, (8, 8), ddraw::RGB565);
+            let sign = surface(&mut call, p, (4, 4), ddraw::RGB565);
+            let mut s = Scene::new(&mut call, target, p);
+            s.fill(target, None, 0);
+            let dev = s.dev;
+            (s.call)(dev7_set_texture, &[dev, 0, art]);
+            let mut want = vec![0u16; (W * H) as usize];
+            let mut paint = |r: [i32; 4], c: u16| {
+                for (x, y) in (r[1]..r[3]).flat_map(|y| (r[0]..r[2]).map(move |x| (x, y))) {
+                    want[(y * W + x) as usize] = c;
+                }
+            };
+            let mut color = 0;
+            for k in 0..9000i32 {
+                // (the first thousand each with a state of its own)
+                if k < 1000 {
+                    (s.call)(dev_set_render_state, &[dev, RS_ZFUNC as u32, 1 + k as u32 % 2]);
+                }
+                if k % 90 == 0 {
+                    color = (k * 7919) as u16;
+                    for a in [art, sign] {
+                        s.lock(a, None, |a, pitch| {
+                            let side = pitch / 2;
+                            (0..side * side).for_each(|i| mem().wr16(a + 2 * i, color));
+                        });
+                    }
+                }
+                let (x, y) = (k * 5 % (W - 3), k * 11 % (H - 3));
+                s.draw([x, y, x + 3, y + 3], 0xffff_ffff);
+                paint([x, y, x + 3, y + 3], color);
+                if k % 130 == 0 {
+                    s.blt(target, Some([y, x / 2, y + 4, x / 2 + 4]), sign, None, false);
+                    paint([y, x / 2, y + 4, x / 2 + 4], color);
+                }
+            }
+            assert!(s.pixels(target) == want);
+            free(p);
+        });
     }
 
     /// How the last draw was cut out.
     #[cfg(windows)]
     fn last_cut() -> Cut {
-        RENDER.with_borrow(|r| r.as_ref().unwrap().last_cut)
+        now(|| render(|r, _| r.last_cut)).unwrap()
     }
 
     /// A window larger than the target: what DirectDraw wrote is read as written, though the
@@ -5382,35 +5957,37 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn enlarged_picture() {
-        let _guard = lock(&DEVICE_TEST);
-        let mut call = caller();
-        if !gl::make() {
-            return;
-        }
-        let p = alloc(0x400);
-        let target = surface(&mut call, p, (W, H), ddraw::RGB565);
-        let art = surface(&mut call, p, (W, H), ddraw::RGB565);
-        let mut s = Scene::new(&mut call, target, p);
-        let mut noise = Vec::new();
-        s.lock(art, None, |a, _| {
-            for k in 0..(W * H) as u32 {
-                noise.push((k * 40503 >> 3) as u16);
-                mem().wr16(a + 2 * k, noise[k as usize]);
+        twice(|| {
+            let _guard = lock(&DEVICE_TEST);
+            let mut call = caller();
+            if !gl::make() {
+                return;
             }
+            let p = alloc(0x400);
+            let target = surface(&mut call, p, (W, H), ddraw::RGB565);
+            let art = surface(&mut call, p, (W, H), ddraw::RGB565);
+            let mut s = Scene::new(&mut call, target, p);
+            let mut noise = Vec::new();
+            s.lock(art, None, |a, _| {
+                for k in 0..(W * H) as u32 {
+                    noise.push((k * 40503 >> 3) as u16);
+                    mem().wr16(a + 2 * k, noise[k as usize]);
+                }
+            });
+            s.view = (96, 72);
+            s.draw([0, 0, W, H], 0xff80_8080);
+            assert_eq!(now(|| render(|r, _| r.phys)), Some((96, 72)));
+            gl::moved();
+            s.fill(target, None, 0x07e0);
+            assert_eq!(gl::moved(), (vec![], vec![]));
+            s.draw([0, 0, 1, 1], 0xff00_ff00);
+            assert_eq!(gl::moved(), (vec![], vec![]), "the whole fill needs no load at any size");
+            assert!(s.pixels(target).iter().all(|&v| v == 0x07e0));
+            s.fill(target, None, 0);
+            s.blt(target, None, art, None, false);
+            assert_eq!(s.pixels(target), noise);
+            free(p);
         });
-        s.view = (96, 72);
-        s.draw([0, 0, W, H], 0xff80_8080);
-        assert_eq!(RENDER.with_borrow(|r| r.as_ref().unwrap().phys), (96, 72));
-        gl::moved();
-        s.fill(target, None, 0x07e0);
-        assert_eq!(gl::moved(), (vec![], vec![]));
-        s.draw([0, 0, 1, 1], 0xff00_ff00);
-        assert_eq!(gl::moved(), (vec![], vec![]), "the whole fill needs no load at any size");
-        assert!(s.pixels(target).iter().all(|&v| v == 0x07e0));
-        s.fill(target, None, 0);
-        s.blt(target, None, art, None, false);
-        assert_eq!(s.pixels(target), noise);
-        free(p);
     }
 
     /// Which draws are enlarged 2D rectangles, and what they show.
@@ -5442,48 +6019,48 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn an_enlarged_icon_is_smooth() {
-        const K: i32 = 3;
-        let _guard = lock(&DEVICE_TEST);
-        let mut call = caller();
-        if !gl::make() {
-            return;
-        }
-        let p = alloc(0x400);
-        let target = surface(&mut call, p, (W, H), ddraw::RGB565);
-        let mut s = Scene::new(&mut call, target, p);
-        s.view = ((W * K) as u32, (H * K) as u32);
-        // a white triangle on the key colour, magenta
-        let icon = surface(&mut s.call, p, (16, 16), ddraw::RGB565);
-        s.lock(icon, None, |a, pitch| {
-            for (x, y) in (0..16u32).flat_map(|y| (0..16u32).map(move |x| (x, y))) {
-                mem().wr16(a + y * pitch + 2 * x, if x <= y { 0xffff } else { 0xf81f });
+        twice(|| {
+            const K: i32 = 3;
+            let _guard = lock(&DEVICE_TEST);
+            let mut call = caller();
+            if !gl::make() {
+                return;
             }
+            let p = alloc(0x400);
+            let target = surface(&mut call, p, (W, H), ddraw::RGB565);
+            let mut s = Scene::new(&mut call, target, p);
+            s.view = ((W * K) as u32, (H * K) as u32);
+            // a white triangle on the key colour, magenta
+            let icon = surface(&mut s.call, p, (16, 16), ddraw::RGB565);
+            s.lock(icon, None, |a, pitch| {
+                for (x, y) in (0..16u32).flat_map(|y| (0..16u32).map(move |x| (x, y))) {
+                    mem().wr16(a + y * pitch + 2 * x, if x <= y { 0xffff } else { 0xf81f });
+                }
+            });
+            s.draw([0, 0, W, H], 0xff00_0000);
+            let info = ddraw::info(icon).unwrap();
+            assert!(info.w == 16);
+            assert!(blit(target, icon, [8, 8, 24, 24], [0, 0, 16, 16], Some((0xf81f, 0xf81f))));
+            let px = framebuffer();
+            let at = |x: i32, y: i32| px[((H * K - 1 - y) * W * K + x) as usize] & 0xff_ffff;
+            assert!(px.iter().all(|&c| {
+                let [r, g, b, _] = c.to_le_bytes();
+                r.abs_diff(g) <= 2 && r.abs_diff(b) <= 2
+            }), "no key colour at the edge");
+            assert_eq!(at(8 * K + 6, 20 * K), 0xff_ffff, "inside");
+            assert_eq!(at(22 * K, 9 * K), 0, "outside");
+            let between = px.iter().filter(|&&c| !matches!(c & 0xff_ffff, 0 | 0xff_ffff)).count();
+            assert!(between > 40, "{between} pixels between");
+            free(p);
         });
-        s.draw([0, 0, W, H], 0xff00_0000);
-        let info = ddraw::info(icon).unwrap();
-        assert!(info.w == 16);
-        assert!(blit(target, icon, [8, 8, 24, 24], [0, 0, 16, 16], Some((0xf81f, 0xf81f))));
-        let px = framebuffer();
-        let at = |x: i32, y: i32| px[((H * K - 1 - y) * W * K + x) as usize] & 0xff_ffff;
-        assert!(px.iter().all(|&c| {
-            let [r, g, b, _] = c.to_le_bytes();
-            r.abs_diff(g) <= 2 && r.abs_diff(b) <= 2
-        }), "no key colour at the edge");
-        assert_eq!(at(8 * K + 6, 20 * K), 0xff_ffff, "inside");
-        assert_eq!(at(22 * K, 9 * K), 0, "outside");
-        let between = px.iter().filter(|&&c| !matches!(c & 0xff_ffff, 0 | 0xff_ffff)).count();
-        assert!(between > 40, "{between} pixels between");
-        free(p);
     }
 
     /// All pixels of the framebuffer, first row at the bottom.
     #[cfg(windows)]
     fn framebuffer() -> Vec<u32> {
-        let gl = gl::current().unwrap();
-        RENDER.with_borrow_mut(|r| {
-            let r = r.as_mut().unwrap();
-            r.flush_batch(&gl);
-            r.resolve(&gl);
+        let read = |r: &mut Render, gl: &glow::Context| {
+            r.flush_batch(gl);
+            r.resolve(gl);
             let (w, h) = (r.phys.0 as i32, r.phys.1 as i32);
             let mut px = vec![0u8; (w * h * 4) as usize];
             unsafe {
@@ -5501,7 +6078,8 @@ mod tests {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(r.fbo));
             }
             px.chunks_exact(4).map(|p| u32::from_le_bytes(p.try_into().unwrap())).collect()
-        })
+        };
+        now(|| render(read)).unwrap()
     }
 
     /// A window larger than the target: writing a few pixels of a drawn picture (Lock of all
@@ -5509,13 +6087,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn an_enlarged_picture_stays_fine() {
-        enlarged_and_written(0);
+        twice(|| {
+            enlarged_and_written(0);
+        });
     }
 
     #[cfg(windows)]
     #[test]
     fn an_enlarged_picture_stays_fine_msaa() {
-        enlarged_and_written(4);
+        twice(|| {
+            enlarged_and_written(4);
+        });
     }
 
     #[cfg(windows)]
@@ -5591,31 +6173,33 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn two_threads_on_a_target() {
-        let _guard = lock(&DEVICE_TEST);
-        let mut call = caller();
-        if !gl::make() {
-            return;
-        }
-        let p = alloc(0x400);
-        let target = surface(&mut call, p, (W, H), ddraw::RGB565);
-        let mut s = Scene::new(&mut call, target, p);
-        s.draw([0, 0, W, H], 0xffff_ffff);
-        s.fill(target, None, 0x001f);
-        let dev = s.dev;
-        std::thread::spawn(move || {
-            assert!(gl::make());
-            let mut s = Scene { call: caller(), p: alloc(0x400), dev, view: (W as u32, H as u32) };
-            assert!(s.pixels(target).iter().all(|&v| v == 0x001f));
-            s.draw([0, 0, 8, 8], 0xffff_0000);
+        twice(|| {
+            let _guard = lock(&DEVICE_TEST);
+            let mut call = caller();
+            if !gl::make() {
+                return;
+            }
+            let p = alloc(0x400);
+            let target = surface(&mut call, p, (W, H), ddraw::RGB565);
+            let mut s = Scene::new(&mut call, target, p);
+            s.draw([0, 0, W, H], 0xffff_ffff);
+            s.fill(target, None, 0x001f);
+            let dev = s.dev;
+            std::thread::spawn(move || {
+                assert!(gl::make());
+                let mut s = Scene { call: caller(), p: alloc(0x400), dev, view: (W as u32, H as u32) };
+                assert!(s.pixels(target).iter().all(|&v| v == 0x001f));
+                s.draw([0, 0, 8, 8], 0xffff_0000);
+                let px = s.pixels(target);
+                assert_eq!((px[0], px[8]), (0xf800, 0x001f));
+            })
+            .join()
+            .unwrap();
+            s.draw([8, 0, 16, 8], 0xff00_ff00);
             let px = s.pixels(target);
-            assert_eq!((px[0], px[8]), (0xf800, 0x001f));
-        })
-        .join()
-        .unwrap();
-        s.draw([8, 0, 16, 8], 0xff00_ff00);
-        let px = s.pixels(target);
-        assert_eq!((px[0], px[8], px[16]), (0xf800, 0x07e0, 0x001f));
-        free(p);
+            assert_eq!((px[0], px[8], px[16]), (0xf800, 0x07e0, 0x001f));
+            free(p);
+        });
     }
 
     // Keep tests using the one active device independent under parallel cargo test.

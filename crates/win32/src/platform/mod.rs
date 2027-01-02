@@ -24,6 +24,7 @@ pub mod dinput;
 pub mod display;
 pub mod dplay;
 mod dmusic;
+mod draw_thread;
 pub mod dshow;
 pub mod dsound;
 #[cfg(windows)]

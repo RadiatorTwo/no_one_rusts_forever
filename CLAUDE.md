@@ -58,7 +58,7 @@ boundaries (`data/functions.json`) and our notes by address (`data/symbols.txt`)
   `--trace-msg` window messages, `--watch` where the game is every 2 s, `--shot=file.png`
   screenshots, `--input="5000:click@320,240 8000:Enter"` scripted input, `--record=file.txt`
   records input, `--no-video`, `--window=1280x960`, `--vsync=0 --max-fps=0` unlimited
-  (measurements; not saved), `--picture-log=file` every picture's time, `--count=file` calls per function,
+  (measurements; not saved), `--draw-thread=0` Direct3D drawn on the game's thread, `--picture-log=file` every picture's time, `--count=file` calls per function,
   `--player-log=file` the player's place, speed and camera at every picture. The
   EXE's path, if given, is the first argument that is not an option.
 
